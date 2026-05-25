@@ -1,114 +1,21 @@
+// Copyright 2026 Abdelrahman Eldesouky
+// SPDX-License-Identifier: MIT
+
 #include "hd_map/hd_map.hpp"
 
-#include <cmath>
-#include <fstream>
 #include <limits>
 
 namespace hd_map
 {
 
-bool HDMap::load(const std::string & json_path)
+bool HDMap::load(const std::string & path)
 {
-  // Prevent re-loading if already loaded - this class is designed to be loaded once per instance
+  // loaded once per instance
   if (loaded_) {
     return true;
   }
-
-  std::ifstream file(json_path);
-  if (!file.is_open()) {
-    return false;
-  }
-
-  nlohmann::json j;
-  try {
-    file >> j;
-  } catch (const nlohmann::json::parse_error & e) {
-    return false;
-  }
-
-  try {
-    parseMetadata(j.at("metadata"));
-    parseLanelets(j.at("lanelets"));
-    parseJunctions(j.at("junctions"));
-    buildLookupTables();
-  } catch (const std::exception & e) {
-    return false;
-  }
-
-  loaded_ = true;
-  return true;
-}
-
-void HDMap::parseMetadata(const nlohmann::json & j)
-{
-  metadata_.map_name = j.at("map_name").get<std::string>();
-  metadata_.version = j.at("version").get<std::string>();
-  metadata_.format = j.at("format").get<std::string>();
-  metadata_.waypoint_spacing_m = j.at("waypoint_spacing_m").get<double>();
-  metadata_.total_lanelets = j.at("total_lanelets").get<int>();
-  metadata_.total_junctions = j.at("total_junctions").get<int>();
-}
-
-void HDMap::parseLanelets(const nlohmann::json & j)
-{
-  lanelets_.reserve(j.size());
-
-  for (const auto & item : j) {
-    Lanelet lane;
-    lane.id = item.at("id").get<std::string>();
-    lane.road_id = item.at("road_id").get<int>();
-    lane.lane_id = item.at("lane_id").get<int>();
-    lane.is_junction = item.at("is_junction").get<bool>();
-    lane.junction_id = item.at("junction_id").get<int>();
-    lane.length_m = item.at("length_m").get<double>();
-
-    // Centerline points
-    lane.centerline.reserve(item.at("centerline").size());
-    for (const auto & pt : item.at("centerline")) {
-      lane.centerline.push_back(
-        {pt.at("x").get<double>(), pt.at("y").get<double>(), pt.at("z").get<double>(),
-         pt.at("heading_rad").get<double>()});
-    }
-
-    // Left boundary
-    lane.left_boundary.reserve(item.at("left_boundary").size());
-    for (const auto & pt : item.at("left_boundary")) {
-      lane.left_boundary.push_back(
-        {pt.at("x").get<double>(), pt.at("y").get<double>(), pt.at("z").get<double>()});
-    }
-
-    // Right boundary
-    lane.right_boundary.reserve(item.at("right_boundary").size());
-    for (const auto & pt : item.at("right_boundary")) {
-      lane.right_boundary.push_back(
-        {pt.at("x").get<double>(), pt.at("y").get<double>(), pt.at("z").get<double>()});
-    }
-
-    // Graph connectivity
-    lane.predecessors = item.at("predecessors").get<std::vector<std::string>>();
-    lane.successors = item.at("successors").get<std::vector<std::string>>();
-    lane.left_neighbor = item.at("left_neighbor").get<std::string>();
-    lane.right_neighbor = item.at("right_neighbor").get<std::string>();
-
-    lanelets_.push_back(std::move(lane));
-  }
-}
-
-void HDMap::parseJunctions(const nlohmann::json & j)
-{
-  junctions_.reserve(j.size());
-
-  for (const auto & item : j) {
-    Junction junc;
-    junc.id = item.at("id").get<int>();
-    junc.center_x = item.at("center_x").get<double>();
-    junc.center_y = item.at("center_y").get<double>();
-    junc.type = item.at("type").get<std::string>();
-    junc.connecting_roads = item.at("connecting_roads").get<std::vector<int>>();
-    junc.internal_lane_ids = item.at("internal_lane_ids").get<std::vector<std::string>>();
-
-    junctions_.push_back(std::move(junc));
-  }
+  loaded_ = loadLanelet2(path);
+  return loaded_;
 }
 
 void HDMap::buildLookupTables()
@@ -125,7 +32,7 @@ void HDMap::buildLookupTables()
   }
 }
 
-const std::vector<Lanelet> & HDMap::getAllLanelets() const { return lanelets_; }
+const std::vector<Lanelet> & HDMap::getAllLanelets() const {return lanelets_;}
 
 const Lanelet * HDMap::getLaneletById(const std::string & id) const
 {
@@ -192,7 +99,7 @@ std::vector<const Lanelet *> HDMap::getPredecessors(const std::string & id) cons
   return result;
 }
 
-const std::vector<Junction> & HDMap::getAllJunctions() const { return junctions_; }
+const std::vector<Junction> & HDMap::getAllJunctions() const {return junctions_;}
 
 const Junction * HDMap::getJunctionById(int junction_id) const
 {

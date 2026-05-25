@@ -1,12 +1,16 @@
+// Copyright 2026 Abdelrahman Eldesouky
+// SPDX-License-Identifier: MIT
+
 #ifndef HD_MAP__HD_MAP_VISUALIZER_NODE_HPP_
 #define HD_MAP__HD_MAP_VISUALIZER_NODE_HPP_
+
+#include <string>
 
 #include <geometry_msgs/msg/point.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <std_msgs/msg/color_rgba.hpp>
 #include <visualization_msgs/msg/marker.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
-
 #include "hd_map/hd_map.hpp"
 
 namespace hd_map_visualizer
@@ -28,7 +32,7 @@ namespace hd_map_visualizer
  * even when it connects after the node starts.
  *
  * Parameters:
- *   map_path            (string) : path to Town01_hd_map.json
+ *   map_path            (string) : path to the Lanelet2 map (.osm)
  *   frame_id            (string) : RViz fixed frame, default "map"
  *   show_boundaries     (bool)   : toggle boundary lines
  *   show_lane_ids       (bool)   : toggle road/lane ID labels

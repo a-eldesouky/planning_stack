@@ -10,7 +10,7 @@ def generate_launch_description():
     map_path_arg = DeclareLaunchArgument(
         'map_path',
         default_value=PathJoinSubstitution([
-            FindPackageShare('hd_map'), 'maps', 'Town01_hd_map.json'
+            FindPackageShare('hd_map'), 'maps', 'Town01_lanelet2.osm'
         ]),
         description='Path to the HD map JSON file'
     )

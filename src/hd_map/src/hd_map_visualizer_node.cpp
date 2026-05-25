@@ -1,3 +1,6 @@
+// Copyright 2026 Abdelrahman Eldesouky
+// SPDX-License-Identifier: MIT
+
 #include "hd_map/hd_map_visualizer_node.hpp"
 
 #include <cmath>
@@ -51,12 +54,12 @@ HDMapVisualizerNode::HDMapVisualizerNode(const rclcpp::NodeOptions & options)
   // Re-publish periodically so RViz picks up after a late connect
   const double period = this->declare_parameter<double>("republish_period_s", 5.0);
   republish_timer_ =
-    this->create_wall_timer(std::chrono::duration<double>(period), [this]() { publishAll(); });
+    this->create_wall_timer(std::chrono::duration<double>(period), [this]() {publishAll();});
 }
 
 void HDMapVisualizerNode::declareParameters()
 {
-  this->declare_parameter<std::string>("map_path", "maps/Town01_hd_map.json");
+  this->declare_parameter<std::string>("map_path", "maps/Town01_lanelet2.osm");
   this->declare_parameter<std::string>("frame_id", "map");
   this->declare_parameter<bool>("show_boundaries", true);
   this->declare_parameter<bool>("show_lane_ids", true);
@@ -248,7 +251,7 @@ visualization_msgs::msg::MarkerArray HDMapVisualizerNode::buildLaneIds() const
     auto m = makeMarker("lane_ids", id++, visualization_msgs::msg::Marker::TEXT_VIEW_FACING);
     m.scale.z = 0.7;
     m.color = rgba(0.78f, 0.75f, 0.91f, 0.85f);  // light lavender
-    m.text = std::to_string(lane.road_id) + "/" + std::to_string(lane.lane_id);
+    m.text = lane.id;
     m.pose.position = pt(mid.position.x, mid.position.y, mid.position.z + z_offset_ + 0.6);
     ma.markers.push_back(std::move(m));
   }
