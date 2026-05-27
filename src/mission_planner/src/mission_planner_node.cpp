@@ -1,9 +1,14 @@
+// Copyright 2026 Abdelrahman Eldesouky
+// SPDX-License-Identifier: MIT
+
 #include "mission_planner/mission_planner_node.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
 
+#include "mission_planner/route_enrichment.hpp"
 #include "planning_msgs/msg/route.hpp"
 
 namespace mission_planner
@@ -38,11 +43,11 @@ MissionPlannerNode::MissionPlannerNode(const rclcpp::NodeOptions & options)
 
   odom_sub_ = create_subscription<nav_msgs::msg::Odometry>(
     odometry_topic, rclcpp::QoS(10),
-    [this](const nav_msgs::msg::Odometry::ConstSharedPtr & msg) { onOdometry(msg); });
+    [this](const nav_msgs::msg::Odometry::ConstSharedPtr & msg) {onOdometry(msg);});
 
   goal_sub_ = create_subscription<geometry_msgs::msg::PoseStamped>(
     goal_topic, rclcpp::QoS(10),
-    [this](const geometry_msgs::msg::PoseStamped::ConstSharedPtr & msg) { onGoalPose(msg); });
+    [this](const geometry_msgs::msg::PoseStamped::ConstSharedPtr & msg) {onGoalPose(msg);});
 
   route_pub_ =
     create_publisher<planning_msgs::msg::Route>(route_topic, rclcpp::QoS(10).transient_local());
@@ -50,12 +55,66 @@ MissionPlannerNode::MissionPlannerNode(const rclcpp::NodeOptions & options)
   route_display_pub_ =
     create_publisher<nav_msgs::msg::Path>(route_display_topic, rclcpp::QoS(10).transient_local());
 
+  // Allow an immediate re-plan the first time a deviation is ever detected.
+  last_replan_time_ = get_clock()->now() -
+    rclcpp::Duration::from_seconds(kMinReplanIntervalS + 1.0);
+
   RCLCPP_INFO(get_logger(), "MissionPlannerNode ready: waiting for goal pose");
 }
 
 void MissionPlannerNode::onOdometry(const nav_msgs::msg::Odometry::ConstSharedPtr & msg)
 {
   last_odom_ = msg;
+  checkRouteDeviation(msg);
+}
+
+void MissionPlannerNode::checkRouteDeviation(const nav_msgs::msg::Odometry::ConstSharedPtr & msg)
+{
+  // Nothing planned yet, or this is the very first odometry before any goal.
+  if (!current_route_ || !last_goal_) {
+    return;
+  }
+
+  const double x = msg->pose.pose.position.x;
+  const double y = msg->pose.pose.position.y;
+
+  double min_dist = std::numeric_limits<double>::max();
+  bool nearest_is_junction = false;
+  for (const auto & rl : current_route_->lanelets) {
+    for (const auto & wp : rl.waypoints) {
+      const double dist = std::hypot(wp.x - x, wp.y - y);
+      if (dist < min_dist) {
+        min_dist = dist;
+        nearest_is_junction = rl.is_junction;
+      }
+    }
+  }
+
+  if (min_dist <= kReplanDeviationThresholdM) {
+    return;
+  }
+
+  // Ego's nearest route point sits inside a junction lanelet: swapping to a new route
+  // here could pull it onto a different turn mid-way through. Hold off until it clears
+  // the junction; the next odometry tick re-checks without consuming the re-plan throttle.
+  if (nearest_is_junction) {
+    RCLCPP_WARN(
+      get_logger(),
+      "Ego is %.1f m from the planned route but inside a junction lanelet: holding off re-plan",
+      min_dist);
+    return;
+  }
+
+  // Throttle: a failed re-plan should not be retried on every odometry tick.
+  const rclcpp::Time now = get_clock()->now();
+  if ((now - last_replan_time_).seconds() < kMinReplanIntervalS) {
+    return;
+  }
+  last_replan_time_ = now;
+
+  RCLCPP_WARN(
+    get_logger(), "Ego is %.1f m from the planned route: re-planning to the same goal", min_dist);
+  planAndPublish(last_goal_->x, last_goal_->y, last_goal_->heading_rad);
 }
 
 void MissionPlannerNode::onGoalPose(const geometry_msgs::msg::PoseStamped::ConstSharedPtr & msg)
@@ -96,8 +155,14 @@ void MissionPlannerNode::planAndPublish(double goal_x, double goal_y, double goa
     return;
   }
 
+  // Remember the active route and its goal so checkRouteDeviation() can re-plan if the
+  // ego vehicle drifts off it.
+  current_route_ = result;
+  last_goal_ = RoutePoint{goal_x, goal_y, 0.0, goal_heading_rad};
+
   // Convert the route to an enriched route (includes road width, junction flags, curvature)
-  // Path Planning must have x,y coordinates, heading, curvature, speed limit, and road/lane width metadata for each waypoint.
+  // Path Planning must have x,y coordinates, heading, curvature, speed limit, and road/lane width
+  // metadata for each waypoint.
   const planning_msgs::msg::Route route_msg = routeToMsg(*result);
 
   // Publish planning_msgs/Route
@@ -113,120 +178,33 @@ void MissionPlannerNode::planAndPublish(double goal_x, double goal_y, double goa
 
 planning_msgs::msg::Route MissionPlannerNode::routeToMsg(const Route & route)
 {
-  // Convert route data to planning_msgs/Route
+  // Width/curvature enrichment lives in route_enrichment.{hpp,cpp} (pure library code,
+  // unit-tested in tests/test_route_enrichment.cpp without needing a ROS runtime).
+  const EnrichedRoute enriched = enrichRoute(
+    route, planner_->getMap(), kDefaultRoadHalfWidth, kMinCurvatureDistance, kMinCurvatureArea);
+
   planning_msgs::msg::Route msg;
   msg.header.stamp = get_clock()->now();
   msg.header.frame_id = "map";
-  msg.total_length_m = route.total_length_m;
+  msg.total_length_m = enriched.total_length_m;
+  msg.start_lanelet_id = enriched.start_lanelet_id;
+  msg.goal_lanelet_id = enriched.goal_lanelet_id;
 
-  // Identify start and goal lanelet IDs
-  if (!route.lanelets.empty()) {
-    msg.start_lanelet_id = route.lanelets.front().id;
-    msg.goal_lanelet_id = route.lanelets.back().id;
-  }
-
-  // Pre-allocate waypoints vector for efficiency (total number of waypoints across all lanelets)
-  size_t total = 0;
-  for (const auto & rl : route.lanelets) {
-    total += rl.waypoints.size();
-  }
-  msg.waypoints.reserve(total);
-
-  // Enrich each waypoint with metadata: road/lane width, junction flag, curvature
-  for (const auto & rl : route.lanelets) {
-    const size_t n = rl.waypoints.size();
-
-    for (size_t i = 0; i < n; ++i) {
-      const auto & wp = rl.waypoints[i];
-      planning_msgs::msg::RouteWaypoint rwp;
-
-      rwp.x = wp.x;
-      rwp.y = wp.y;
-      rwp.z = wp.z;
-      rwp.heading = wp.heading_rad;
-      rwp.is_junction = rl.is_junction;
-
-      auto [road_half_width, lane_half_width] = calculateWidths(wp.x, wp.y, rl.id);
-      rwp.road_half_width = road_half_width;
-      rwp.lane_half_width = lane_half_width;
-
-      if (i > 0 && i + 1 < rl.waypoints.size()) {
-        rwp.curvature = calculateCurvature(rl.waypoints[i - 1], wp, rl.waypoints[i + 1]);
-      } else if (!msg.waypoints.empty()) {
-        rwp.curvature = msg.waypoints.back().curvature;
-      } else {
-        rwp.curvature = 0.0;
-      }
-
-      msg.waypoints.push_back(rwp);
-    }
+  msg.waypoints.reserve(enriched.waypoints.size());
+  for (const auto & ewp : enriched.waypoints) {
+    planning_msgs::msg::RouteWaypoint rwp;
+    rwp.x = ewp.x;
+    rwp.y = ewp.y;
+    rwp.z = ewp.z;
+    rwp.heading = ewp.heading_rad;
+    rwp.is_junction = ewp.is_junction;
+    rwp.road_half_width = ewp.road_half_width;
+    rwp.lane_half_width = ewp.lane_half_width;
+    rwp.curvature = ewp.curvature;
+    msg.waypoints.push_back(rwp);
   }
 
   return msg;
-}
-
-std::pair<double, double> MissionPlannerNode::calculateWidths(
-  double x, double y, const std::string & lanelet_id) const
-{
-  // O(1) lookup by ID: the waypoint already belongs to this lanelet,
-  // so there is no need for an O(n) nearest-lanelet search here.
-  const hd_map::Lanelet * lanelet = planner_->getMap().getLaneletById(lanelet_id);
-
-  if (!lanelet || lanelet->left_boundary.empty() || lanelet->right_boundary.empty()) {
-    RCLCPP_WARN(
-      get_logger(),
-      "Waypoint (%.2f, %.2f) has no nearby lanelet: using default widths (road_half_width=%.1f, "
-      "lane_half_width=%.1f)",
-      x, y, kDefaultRoadHalfWidth, kDefaultRoadHalfWidth / 2.0);
-    return {kDefaultRoadHalfWidth, kDefaultRoadHalfWidth / 2.0};
-  }
-
-  double left_dist = std::numeric_limits<double>::infinity();
-  double right_dist = std::numeric_limits<double>::infinity();
-
-  for (const auto & bp : lanelet->left_boundary) {
-    left_dist = std::min(left_dist, std::hypot(bp.x - x, bp.y - y));
-  }
-  for (const auto & bp : lanelet->right_boundary) {
-    right_dist = std::min(right_dist, std::hypot(bp.x - x, bp.y - y));
-  }
-
-  const double lane_half_width = std::min(left_dist, right_dist);
-  const double road_half_width = std::max(left_dist, right_dist);
-
-  return {road_half_width, lane_half_width};
-}
-
-double MissionPlannerNode::calculateCurvature(
-  const RoutePoint & prev, const RoutePoint & curr, const RoutePoint & next)
-{
-  // Three-point curvature estimate:
-  // κ = 4A / (a * b * c)
-  // where A is the triangle area formed by prev, curr, and next.
-  const double ax = prev.x - curr.x;
-  const double ay = prev.y - curr.y;
-  const double bx = next.x - curr.x;
-  const double by = next.y - curr.y;
-
-  // This is twice the signed triangle area.
-  const double cross = ax * by - ay * bx;
-
-  const double norm_a = std::hypot(ax, ay);
-  const double norm_b = std::hypot(bx, by);
-  const double norm_c = std::hypot(next.x - prev.x, next.y - prev.y);
-
-  if (
-    norm_a < kMinCurvatureDistance || norm_b < kMinCurvatureDistance ||
-    norm_c < kMinCurvatureDistance)
-  {
-    return 0.0;
-  }
-
-  if (std::abs(cross) < kMinCurvatureArea) {
-    return 0.0;
-  }
-
-  return (2.0 * std::abs(cross)) / (norm_a * norm_b * norm_c);
 }
 
 nav_msgs::msg::Path MissionPlannerNode::routeToDisplayPath(const planning_msgs::msg::Route & route)

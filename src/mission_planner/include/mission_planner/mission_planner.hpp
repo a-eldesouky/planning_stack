@@ -1,3 +1,6 @@
+// Copyright 2026 Abdelrahman Eldesouky
+// SPDX-License-Identifier: MIT
+
 #ifndef MISSION_PLANNER__MISSION_PLANNER_HPP_
 #define MISSION_PLANNER__MISSION_PLANNER_HPP_
 
@@ -64,14 +67,14 @@ struct Route
   double total_length_m{0.0};          ///< Sum of all lanelet lengths
 
   /// @brief Returns true if the route contains no lanelets.
-  bool empty() const { return lanelets.empty(); }
+  bool empty() const {return lanelets.empty();}
 };
 
 /**
  * @class MissionPlanner
  * @brief Global route planner using A* search on the HD map lanelet graph.
  *
- * Loads the HD map from a JSON file at construction, then plans routes
+ * Loads the HD map from a Lanelet2 .osm file at construction, then plans routes
  * on demand via plan(). The planner is stateless after construction:
  * plan() is fully const and thread-safe for concurrent calls.
  *
@@ -93,7 +96,7 @@ public:
   /**
      * @brief Construct and load the HD map.
      *
-     * @param hd_map_path Absolute path to hd_map.json from the HD map generator.
+     * @param hd_map_path Absolute path to the Lanelet2 map (.osm).
      * @throws std::runtime_error if the map file cannot be loaded.
      */
   explicit MissionPlanner(const std::string & hd_map_path);
@@ -101,7 +104,7 @@ public:
   /**
      * @brief Returns true if the HD map loaded successfully.
      */
-  bool isReady() const { return map_ && map_->isLoaded(); }
+  bool isReady() const {return map_ && map_->isLoaded();}
 
   /**
    * @brief Expose the HD map for road geometry queries in routeToMsg.
@@ -111,7 +114,7 @@ public:
    *
    * @return Reference to the loaded HDMap.
    */
-  const hd_map::HDMap & getMap() const { return *map_; }
+  const hd_map::HDMap & getMap() const {return *map_;}
 
   /**
      * @brief Plan a global route from current pose to goal position.
@@ -129,12 +132,12 @@ public:
   /**
      * @brief Find the nearest heading-compatible lanelet to a pose.
      *
-     * Searches within kSnapRadiusM for centerline points whose heading
-     * matches heading_rad within kHeadingThreshold. Falls back to raw
-     * nearest lanelet if no heading-compatible candidate is found.
+     * Searches within kSnapRadiusM, then kWideSnapRadiusM, for centerline points
+     * whose heading matches heading_rad within kHeadingThreshold. There is no
+     * position-only fallback: a pose with no matching lanelet is rejected.
      *
      * @param pose Pose to snap (x, y, heading_rad)
-     * @return Pointer to best matching lanelet, or nullptr if map is empty.
+     * @return Pointer to best matching lanelet, or nullptr if none matches.
      */
   const hd_map::Lanelet * findNearestLanelet(const RoutePoint & pose) const;
 
@@ -149,7 +152,7 @@ private:
     double f{0.0};   ///< g + heuristic estimate to goal
 
     /// Min-heap ordering: lowest f expanded first.
-    bool operator>(const AStarNode & other) const { return f > other.f; }
+    bool operator>(const AStarNode & other) const {return f > other.f;}
   };
 
   /**
@@ -164,26 +167,29 @@ private:
     const std::string & start_id, const std::string & goal_id) const;
 
   /**
-     * @brief Euclidean heuristic from lanelet midpoint to goal.
-     *
-     * Admissible — never overestimates true path cost.
-     *
-     * @param lane    Lanelet to evaluate
-     * @param goal    Goal position (x, y) in map frame
-     * @return        Estimated remaining distance in metres
-     */
-  double heuristic(const hd_map::Lanelet & lane, Point2D goal) const;
+   * @brief Straight-line distance from the end of a lanelet to the end of the goal lanelet.
+   *
+   * With edgeCost() as the step cost, the remaining driven distance from the end
+   * of `lane` to the end of the goal is at least this straight line, so the
+   * heuristic is admissible and consistent (up to millimetre rounding in the
+   * map's length_m values). A* therefore returns the same route cost as Dijkstra;
+   * tests/test_mission_planner.cpp checks this on many start/goal pairs.
+   *
+   * @param lane      Lanelet to evaluate
+   * @param goal_end  Last centerline point of the goal lanelet (map frame)
+   * @return          Lower bound on the remaining distance [m]
+   */
+  static double heuristic(const hd_map::Lanelet & lane, Point2D goal_end);
 
   /**
-     * @brief Return the centerline midpoint of a lanelet.
-     *
-     * Uses the middle index of the centerline array — more spatially
-     * accurate than using the entry or exit point alone.
-     *
-     * @param lane  Lanelet to query
-     * @return      2D midpoint in map frame
-     */
-  Point2D getCenterlineMidpoint(const hd_map::Lanelet & lane) const;
+   * @brief Cost of moving from `from` into its successor `to`.
+   *
+   * Connection gap between the centerlines plus the full length of `to` [m].
+   */
+  static double edgeCost(const hd_map::Lanelet & from, const hd_map::Lanelet & to);
+
+  /// Last centerline point of a lanelet in the map frame.
+  static Point2D centerlineEnd(const hd_map::Lanelet & lane);
 
   /**
      * @brief Build a rich Route struct from an ordered lanelet ID list.
@@ -207,6 +213,7 @@ private:
   std::unique_ptr<hd_map::HDMap> map_;  ///< Owns the loaded HD map
 
   static constexpr double kSnapRadiusM = 2.0;              ///< Snap search radius (metres)
+  static constexpr double kWideSnapRadiusM = 5.0;          ///< Second, wider search (metres)
   static constexpr double kHeadingThreshold = M_PI / 2.0;  ///< Max heading diff (90°)
 };
 

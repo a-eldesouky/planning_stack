@@ -13,6 +13,7 @@ find_package(planning_msgs      REQUIRED)
 
 add_library(mission_planner_lib SHARED
     src/mission_planner.cpp
+    src/route_enrichment.cpp
 )
 
 target_include_directories(mission_planner_lib PUBLIC
@@ -63,9 +64,30 @@ if(BUILD_TESTING)
         hd_map
     )
 
-    # Inject absolute path to test data at compile time
+    # Use the Town01 map installed by the hd_map package (share/hd_map/maps).
+    get_filename_component(HD_MAP_SHARE_DIR "${hd_map_DIR}/.." ABSOLUTE)
     target_compile_definitions(test_mission_planner PRIVATE
-        TOWN01_MAP_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/data/Town01_hd_map.json"
+        TOWN01_MAP_PATH="${HD_MAP_SHARE_DIR}/maps/Town01_lanelet2.osm"
+    )
+
+    ament_add_gtest(test_route_enrichment
+        tests/test_route_enrichment.cpp
+    )
+
+    target_include_directories(test_route_enrichment PRIVATE
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    )
+
+    target_link_libraries(test_route_enrichment
+        mission_planner_lib
+    )
+
+    ament_target_dependencies(test_route_enrichment
+        hd_map
+    )
+
+    target_compile_definitions(test_route_enrichment PRIVATE
+        TOWN01_MAP_PATH="${HD_MAP_SHARE_DIR}/maps/Town01_lanelet2.osm"
     )
 endif()
 

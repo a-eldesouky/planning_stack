@@ -1,7 +1,11 @@
+// Copyright 2026 Abdelrahman Eldesouky
+// SPDX-License-Identifier: MIT
+
 #include "mission_planner/mission_planner.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <iostream>
 #include <limits>
 #include <queue>
 #include <stdexcept>
@@ -57,37 +61,48 @@ std::optional<Route> MissionPlanner::plan(RoutePoint start, RoutePoint goal) con
 
 const hd_map::Lanelet * MissionPlanner::findNearestLanelet(const RoutePoint & pose) const
 {
-  const hd_map::Lanelet * best = nullptr;
-  double min_dist = std::numeric_limits<double>::max();
-
   const auto & lanelets = map_->getAllLanelets();
-  const double snap_radius_sq = kSnapRadiusM * kSnapRadiusM;
 
-  for (const auto & lane : lanelets) {
-    for (const auto & pt : lane.centerline) {
-      const double dx = pt.position.x - pose.x;
-      const double dy = pt.position.y - pose.y;
-      const double dist_sq = dx * dx + dy * dy;
-
-      if (dist_sq <= snap_radius_sq) {
-        double heading_diff = std::fmod(std::abs(pt.heading_rad - pose.heading_rad), 2.0 * M_PI);
-        if (heading_diff > M_PI) {
-          heading_diff = 2.0 * M_PI - heading_diff;
-        }
-
-        if (heading_diff <= kHeadingThreshold && dist_sq < min_dist) {
-          min_dist = dist_sq;
-          best = &lane;
+  // Nearest centerline point within radius_m whose heading matches the pose.
+  const auto nearestCompatible = [&](double radius_m) -> const hd_map::Lanelet * {
+      const hd_map::Lanelet * best = nullptr;
+      double min_dist_sq = radius_m * radius_m;
+      for (const auto & lane : lanelets) {
+        for (const auto & pt : lane.centerline) {
+          const double dx = pt.position.x - pose.x;
+          const double dy = pt.position.y - pose.y;
+          const double dist_sq = dx * dx + dy * dy;
+          if (dist_sq > min_dist_sq) {
+            continue;
+          }
+          double heading_diff = std::fmod(std::abs(pt.heading_rad - pose.heading_rad), 2.0 * M_PI);
+          if (heading_diff > M_PI) {
+            heading_diff = 2.0 * M_PI - heading_diff;
+          }
+          if (heading_diff <= kHeadingThreshold) {
+            min_dist_sq = dist_sq;
+            best = &lane;
+          }
         }
       }
-    }
+      return best;
+    };
+
+  if (const auto * lane = nearestCompatible(kSnapRadiusM)) {
+    return lane;
+  }
+  if (const auto * lane = nearestCompatible(kWideSnapRadiusM)) {
+    return lane;
   }
 
-  if (!best) {
-    best = map_->getNearestLanelet(pose.x, pose.y);
-  }
-
-  return best;
+  // Nothing drivable in this direction nearby. There used to be a position-only fallback
+  // here; it picked the opposite-direction lane and A* then returned a loop around the
+  // town (1.5 km for a 60 m trip in CARLA, and a re-plan loop after the car left the
+  // road). Refusing the pose makes plan() fail, so the caller keeps its current route.
+  std::cerr << "[MissionPlanner] no lanelet within " << kWideSnapRadiusM
+            << " m of (" << pose.x << ", " << pose.y << ") matches heading " << pose.heading_rad
+            << " rad: pose rejected\n";
+  return nullptr;
 }
 
 std::vector<std::string> MissionPlanner::runAStar(
@@ -103,7 +118,7 @@ std::vector<std::string> MissionPlanner::runAStar(
     return {};
   }
 
-  const Point2D goal_pt = getCenterlineMidpoint(*goal_lane);
+  const Point2D goal_pt = centerlineEnd(*goal_lane);
 
   std::priority_queue<AStarNode, std::vector<AStarNode>, std::greater<AStarNode>> open_set;
 
@@ -136,9 +151,10 @@ std::vector<std::string> MissionPlanner::runAStar(
     if (!closed.count(current.id)) {
       closed.insert(current.id);
 
+      const hd_map::Lanelet * current_lane = map_->getLaneletById(current.id);
       for (const hd_map::Lanelet * succ : map_->getSuccessors(current.id)) {
-        if (succ && !closed.count(succ->id)) {
-          const double tentative_g = g_cost.at(current.id) + succ->length_m;
+        if (succ && current_lane && !closed.count(succ->id)) {
+          const double tentative_g = g_cost.at(current.id) + edgeCost(*current_lane, *succ);
 
           const auto it = g_cost.find(succ->id);
           if (it == g_cost.end() || tentative_g < it->second) {
@@ -156,23 +172,36 @@ std::vector<std::string> MissionPlanner::runAStar(
   return {};  // no path found
 }
 
-double MissionPlanner::heuristic(const hd_map::Lanelet & lane, Point2D goal) const
+double MissionPlanner::heuristic(const hd_map::Lanelet & lane, Point2D goal_end)
 {
   if (lane.centerline.empty()) {
     return 0.0;
   }
 
-  const Point2D mid = getCenterlineMidpoint(lane);
-  return std::hypot(mid.x - goal.x, mid.y - goal.y);
+  const Point2D end = centerlineEnd(lane);
+  return std::hypot(end.x - goal_end.x, end.y - goal_end.y);
 }
 
-Point2D MissionPlanner::getCenterlineMidpoint(const hd_map::Lanelet & lane) const
+double MissionPlanner::edgeCost(const hd_map::Lanelet & from, const hd_map::Lanelet & to)
+{
+  // Driven distance: the connection gap between the two centerlines plus the
+  // length of the lanelet being entered.
+  double gap = 0.0;
+  if (!from.centerline.empty() && !to.centerline.empty()) {
+    const auto & a = from.centerline.back().position;
+    const auto & b = to.centerline.front().position;
+    gap = std::hypot(b.x - a.x, b.y - a.y);
+  }
+  return gap + to.length_m;
+}
+
+Point2D MissionPlanner::centerlineEnd(const hd_map::Lanelet & lane)
 {
   if (lane.centerline.empty()) {
     return {0.0, 0.0};
   }
-  const auto & pt = lane.centerline[lane.centerline.size() / 2];
-  return {pt.position.x, pt.position.y};
+  const auto & pt = lane.centerline.back().position;
+  return {pt.x, pt.y};
 }
 
 static size_t closestCenterlineIndex(const hd_map::Lanelet & lane, double x, double y)
