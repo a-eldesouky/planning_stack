@@ -1,13 +1,17 @@
+// Copyright 2026 Abdelrahman Eldesouky
+// SPDX-License-Identifier: MIT
+
 #ifndef BEHAVIOR_PLANNER__ACTIONS_HPP_
 #define BEHAVIOR_PLANNER__ACTIONS_HPP_
 
 #include <behaviortree_cpp/behavior_tree.h>
 
 #include <memory>
+#include <string>
+#include <utility>
+
 #include <rclcpp/clock.hpp>
 #include <rclcpp/rclcpp.hpp>
-#include <string>
-
 #include "behavior_planner/behavior_context.hpp"
 
 namespace behavior_planner
@@ -16,21 +20,18 @@ namespace behavior_planner
 /**
  * @brief Base class for synchronous behavior tree action nodes.
  *
- * This class stores the shared behavior context, ROS logger, and clock used by
- * all behavior planner action nodes. It avoids duplicating common constructor
- * arguments across the concrete action implementations.
+ * Stores the shared behavior context, ROS logger, and clock used by all
+ * behavior planner action nodes.
  */
 class ActionBase : public BT::SyncActionNode
 {
 public:
   /**
-   * @brief Construct a behavior tree action node.
-   *
    * @param name BehaviorTree.CPP node name.
    * @param config BehaviorTree.CPP node configuration.
-   * @param ctx Shared behavior context containing planner state and decisions.
+   * @param ctx Shared behavior context containing planner state and the command.
    * @param logger ROS 2 logger used by the action node.
-   * @param clock ROS 2 clock used for throttled logging or timing logic.
+   * @param clock ROS 2 clock used for throttled logging.
    */
   ActionBase(
     const std::string & name, const BT::NodeConfig & config, std::shared_ptr<BehaviorContext> ctx,
@@ -43,15 +44,8 @@ public:
   {
   }
 
-  /**
-   * @brief Return the ports exposed by this node.
-   *
-   * The current action nodes use the shared behavior context directly and do not
-   * expose BehaviorTree.CPP input or output ports.
-   *
-   * @return Empty port list.
-   */
-  static BT::PortsList providedPorts() { return {}; }
+  /// The action nodes use the shared context directly and expose no ports.
+  static BT::PortsList providedPorts() {return {};}
 
 protected:
   std::shared_ptr<BehaviorContext> ctx_;  ///< Kept alive; use view_ in tick() implementations.
@@ -61,154 +55,67 @@ protected:
 };
 
 /**
- * @brief Action node that commands the vehicle to stop for a traffic light.
+ * @brief Lateral maneuver: avoid the static obstacle ahead.
  *
- * This action is expected to be selected when the behavior tree detects a red or
- * blocking traffic light ahead. It updates the behavior context with a stop
- * command for downstream planning/control modules.
- */
-class StopAtTrafficLight : public ActionBase
-{
-public:
-  /**
-   * @brief Construct the StopAtTrafficLight action node.
-   *
-   * @param name BehaviorTree.CPP node name.
-   * @param config BehaviorTree.CPP node configuration.
-   * @param ctx Shared behavior context.
-   * @param logger ROS 2 logger.
-   * @param clock ROS 2 clock.
-   */
-  StopAtTrafficLight(
-    const std::string & name, const BT::NodeConfig & config, std::shared_ptr<BehaviorContext> ctx,
-    rclcpp::Logger logger, rclcpp::Clock::SharedPtr clock);
-
-  /**
-   * @brief Execute the stop-at-traffic-light behavior.
-   *
-   * @return BT::NodeStatus::SUCCESS when the behavior command is written.
-   */
-  BT::NodeStatus tick() override;
-};
-
-/**
- * @brief Action node that requests an obstacle avoidance maneuver.
- *
- * This action is used when a static obstacle blocks the current lane and the
- * behavior planner decides that an avoidance maneuver should be attempted by
- * the downstream local planner.
+ * Sets the maneuver to MANEUVER_AVOID_OBSTACLE and limits speed to avoidance_speed.
  */
 class RequestAvoidance : public ActionBase
 {
 public:
-  /**
-   * @brief Construct the RequestAvoidance action node.
-   *
-   * @param name BehaviorTree.CPP node name.
-   * @param config BehaviorTree.CPP node configuration.
-   * @param ctx Shared behavior context.
-   * @param logger ROS 2 logger.
-   * @param clock ROS 2 clock.
-   */
   RequestAvoidance(
     const std::string & name, const BT::NodeConfig & config, std::shared_ptr<BehaviorContext> ctx,
     rclcpp::Logger logger, rclcpp::Clock::SharedPtr clock);
 
-  /**
-   * @brief Execute the avoidance request behavior.
-   *
-   * @return BT::NodeStatus::SUCCESS when the avoidance command is written.
-   */
+  /// @return Always SUCCESS.
   BT::NodeStatus tick() override;
 };
 
 /**
- * @brief Action node that commands the vehicle to wait behind an obstacle.
- *
- * This action is used when a leading obstacle is blocking the lane and no safe
- * avoidance behavior should be requested.
+ * @brief Lateral maneuver: keep the lane (the default when avoidance is not chosen).
  */
-class WaitBehindObstacle : public ActionBase
+class KeepLane : public ActionBase
 {
 public:
-  /**
-   * @brief Construct the WaitBehindObstacle action node.
-   *
-   * @param name BehaviorTree.CPP node name.
-   * @param config BehaviorTree.CPP node configuration.
-   * @param ctx Shared behavior context.
-   * @param logger ROS 2 logger.
-   * @param clock ROS 2 clock.
-   */
-  WaitBehindObstacle(
+  KeepLane(
     const std::string & name, const BT::NodeConfig & config, std::shared_ptr<BehaviorContext> ctx,
     rclcpp::Logger logger, rclcpp::Clock::SharedPtr clock);
 
-  /**
-   * @brief Execute the wait-behind-obstacle behavior.
-   *
-   * @return BT::NodeStatus::SUCCESS when the wait command is written.
-   */
+  /// @return Always SUCCESS.
   BT::NodeStatus tick() override;
 };
 
 /**
- * @brief Action node that commands vehicle-following behavior.
+ * @brief Longitudinal constraint: stop for a red light, or a yellow light that can be stopped for.
  *
- * This action is used when a moving leading vehicle is detected ahead. It
- * requests a following behavior instead of free lane following.
+ * Uses the stable (hysteresis-filtered) red/yellow state. A yellow light only adds a stop
+ * when the ego can stop before the line at yellow_stop_decel; otherwise it proceeds.
  */
-class FollowLeadingVehicle : public ActionBase
+class ApplyTrafficLightConstraint : public ActionBase
 {
 public:
-  /**
-   * @brief Construct the FollowLeadingVehicle action node.
-   *
-   * @param name BehaviorTree.CPP node name.
-   * @param config BehaviorTree.CPP node configuration.
-   * @param ctx Shared behavior context.
-   * @param logger ROS 2 logger.
-   * @param clock ROS 2 clock.
-   */
-  FollowLeadingVehicle(
+  ApplyTrafficLightConstraint(
     const std::string & name, const BT::NodeConfig & config, std::shared_ptr<BehaviorContext> ctx,
     rclcpp::Logger logger, rclcpp::Clock::SharedPtr clock);
 
-  /**
-   * @brief Execute the follow-leading-vehicle behavior.
-   *
-   * @return BT::NodeStatus::SUCCESS when the following command is written.
-   */
+  /// @return Always SUCCESS, with or without a stop added.
   BT::NodeStatus tick() override;
 };
 
 /**
- * @brief Default action node for normal lane-following behavior.
+ * @brief Longitudinal constraint: time-gap following behind the lead vehicle.
  *
- * This action is selected when no higher-priority behavior is active, such as
- * traffic-light stopping, obstacle avoidance, or leading-vehicle following.
+ * Adds a stop at standstill_gap behind the leader and, inside the desired time gap,
+ * caps speed at the leader's speed. Skipped while the avoidance maneuver is passing
+ * that same obstacle.
  */
-class FollowLane : public ActionBase
+class ApplyLeadVehicleConstraint : public ActionBase
 {
 public:
-  /**
-   * @brief Construct the FollowLane action node.
-   *
-   * @param name BehaviorTree.CPP node name.
-   * @param config BehaviorTree.CPP node configuration.
-   * @param ctx Shared behavior context.
-   * @param logger ROS 2 logger.
-   * @param clock ROS 2 clock.
-   */
-  FollowLane(
+  ApplyLeadVehicleConstraint(
     const std::string & name, const BT::NodeConfig & config, std::shared_ptr<BehaviorContext> ctx,
     rclcpp::Logger logger, rclcpp::Clock::SharedPtr clock);
 
-  /**
-   * @brief Execute the default lane-following behavior.
-   *
-   * @return BT::NodeStatus::SUCCESS when the lane-following command is written.
-   */
+  /// @return Always SUCCESS, with or without constraints added.
   BT::NodeStatus tick() override;
 };
 

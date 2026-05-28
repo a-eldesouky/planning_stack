@@ -1,31 +1,16 @@
+// Copyright 2026 Abdelrahman Eldesouky
+// SPDX-License-Identifier: MIT
+
 #include "behavior_planner/behavior_context.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
 
+#include "behavior_planner/route_geometry.hpp"
+
 namespace behavior_planner
 {
-
-// Free function
-
-const char * behaviorModeToString(BehaviorMode mode)
-{
-  switch (mode) {
-    case BehaviorMode::FollowLane:
-      return "FOLLOW_LANE";
-    case BehaviorMode::FollowLeadingVehicle:
-      return "FOLLOW_LEADING_VEHICLE";
-    case BehaviorMode::AvoidStaticObstacle:
-      return "AVOID_STATIC_OBSTACLE";
-    case BehaviorMode::StopAtTrafficLight:
-      return "STOP_AT_TRAFFIC_LIGHT";
-    case BehaviorMode::WaitBehindObstacle:
-      return "WAIT_BEHIND_OBSTACLE";
-    default:
-      return "UNKNOWN";
-  }
-}
 
 // BehaviorContext: update methods
 
@@ -57,7 +42,7 @@ void BehaviorContext::updateHysteresis()
 
   // Static obstacle hysteresis.
   const bool is_static = has_leading_vehicle && leading_vehicle.has_value() &&
-                         leading_vehicle->speed < params.static_speed_threshold;
+    leading_vehicle->speed < params.static_speed_threshold;
 
   if (is_static) {
     static_obstacle_count = std::min(
@@ -71,9 +56,9 @@ void BehaviorContext::updateHysteresis()
 
   // Traffic light stop hysteresis.
   const bool tl_stop =
-    distance_to_traffic_light <= params.junction_detection_distance &&
+    distance_to_traffic_light <= params.traffic_light_detection_distance &&
     (relevant_traffic_light_state == static_cast<uint8_t>(TrafficLightState::Red) ||
-     relevant_traffic_light_state == static_cast<uint8_t>(TrafficLightState::Yellow));
+    relevant_traffic_light_state == static_cast<uint8_t>(TrafficLightState::Yellow));
 
   if (tl_stop) {
     traffic_light_count = std::min(
@@ -142,63 +127,58 @@ void BehaviorContext::updateRelevantTrafficLight()
   distance_to_traffic_light = std::numeric_limits<double>::max();
   relevant_traffic_light_state = static_cast<uint8_t>(TrafficLightState::Unknown);
 
-  static constexpr uint8_t kRed = static_cast<uint8_t>(TrafficLightState::Red);
-  static constexpr uint8_t kYellow = static_cast<uint8_t>(TrafficLightState::Yellow);
-  static constexpr uint8_t kGreen = static_cast<uint8_t>(TrafficLightState::Green);
-  static constexpr uint8_t kUnknown = static_cast<uint8_t>(TrafficLightState::Unknown);
+  // Stop lines sit on the lane center; other approaches are at least a lane width away.
+  static constexpr double kStopLineLateralTolerance = 1.5;
+  // A line the front bumper has crossed by more than this is behind us: keep going.
+  static constexpr double kPassedLineTolerance = 0.5;
+  // Two lines closer than this are treated as the same line (worst state wins).
+  static constexpr double kSameLineTolerance = 1.0;
 
-  static constexpr double kHeadingToleranceRad = 45.0 * M_PI / 180.0;
-  static constexpr double kTlLateralThreshold = 5.0;
+  const auto ego = projectOntoRoute(
+    global_route.waypoints, ego_odom.pose.pose.position.x, ego_odom.pose.pose.position.y);
+  if (!ego) {
+    return;
+  }
+  const double ego_half_length = 0.5 * params.ego_length;
 
-  const double ego_yaw = egoYaw();
-  const double ex = ego_odom.pose.pose.position.x;
-  const double ey = ego_odom.pose.pose.position.y;
+  const auto statePriority = [](uint8_t state) -> int {
+      switch (state) {
+        case static_cast<uint8_t>(TrafficLightState::Red):
+          return 3;
+        case static_cast<uint8_t>(TrafficLightState::Yellow):
+          return 2;
+        case static_cast<uint8_t>(TrafficLightState::Green):
+          return 1;
+        default:
+          return 0;
+      }
+    };
 
-  uint8_t worst_state = kUnknown;
-
+  double best_distance = std::numeric_limits<double>::max();
+  int best_priority = -1;
   for (const auto & tl : traffic_lights) {
-    const double fwd = forwardDistanceToPoint(tl.x, tl.y);
-    const double dist = distanceToPoint(tl.x, tl.y);
-
-    if (fwd <= 0.0) {
+    const auto line = projectOntoRoute(global_route.waypoints, tl.stop_line_x, tl.stop_line_y);
+    if (!line || line->lateral > kStopLineLateralTolerance) {
       continue;
     }
-    if (dist > params.junction_detection_distance) {
+    const double distance = line->arc_length - ego->arc_length;
+    if (distance - ego_half_length < -kPassedLineTolerance ||
+      distance > params.traffic_light_detection_distance)
+    {
       continue;
     }
-
-    // Reject traffic lights outside the ego heading cone.
-    double heading_diff = std::atan2(tl.y - ey, tl.x - ex) - ego_yaw;
-    while (heading_diff > M_PI) {
-      heading_diff -= 2.0 * M_PI;
-    }
-    while (heading_diff < -M_PI) {
-      heading_diff += 2.0 * M_PI;
-    }
-
-    if (std::abs(heading_diff) > kHeadingToleranceRad) {
-      continue;
-    }
-
-    // Reject traffic lights far from the current route corridor.
-    if (lateralDistanceToRoute(tl.x, tl.y) > kTlLateralThreshold) {
-      continue;
-    }
-
-    if (dist < distance_to_traffic_light) {
-      distance_to_traffic_light = dist;
-    }
-
-    if (tl.state == kRed) {
-      worst_state = kRed;
-    } else if (tl.state == kYellow && worst_state != kRed) {
-      worst_state = kYellow;
-    } else if (tl.state == kGreen && worst_state == kUnknown) {
-      worst_state = kGreen;
+    const int priority = statePriority(tl.state);
+    const bool nearer_line = distance < best_distance - kSameLineTolerance;
+    const bool same_line = std::abs(distance - best_distance) <= kSameLineTolerance;
+    if (nearer_line || (same_line && priority > best_priority)) {
+      best_distance = distance;
+      best_priority = priority;
+      relevant_traffic_light_state = tl.state;
     }
   }
-
-  relevant_traffic_light_state = worst_state;
+  if (best_priority >= 0) {
+    distance_to_traffic_light = best_distance;
+  }
 }
 
 // BehaviorContext: query helpers
@@ -246,18 +226,18 @@ double BehaviorContext::lateralDistanceToRoute(double px, double py) const
 
 // ConditionView
 
-void ConditionView::setAvoidanceLatched(bool value) { ctx_.avoidance_latched = value; }
+void ConditionView::setAvoidanceLatched(bool value) {ctx_.avoidance_latched = value;}
 
 void ConditionView::setAvoidancePermanentlyBlocked(bool value)
 {
   ctx_.avoidance_permanently_blocked = value;
 }
 
-void ConditionView::incrementStallTicks() { ++ctx_.avoidance_stall_ticks; }
+void ConditionView::incrementStallTicks() {++ctx_.avoidance_stall_ticks;}
 
-void ConditionView::resetStallTicks() { ctx_.avoidance_stall_ticks = 0; }
+void ConditionView::resetStallTicks() {ctx_.avoidance_stall_ticks = 0;}
 
-void ConditionView::setAvoidanceLastFwd(double fwd) { ctx_.avoidance_last_fwd = fwd; }
+void ConditionView::setAvoidanceLastFwd(double fwd) {ctx_.avoidance_last_fwd = fwd;}
 
 void ConditionView::latchObstacle(double x, double y, double half_length, double forward_dist)
 {
@@ -267,21 +247,27 @@ void ConditionView::latchObstacle(double x, double y, double half_length, double
   ctx_.latched_obstacle_forward_dist = forward_dist;
 }
 
-void ConditionView::resetAvoidanceState() { ctx_.resetAvoidanceState(); }
+void ConditionView::resetAvoidanceState() {ctx_.resetAvoidanceState();}
 
 // ActionView
 
-planning_msgs::msg::BehaviorCommand & ActionView::command() { return ctx_.current_command; }
+planning_msgs::msg::BehaviorCommand & ActionView::command() {return ctx_.current_command;}
 
-const BehaviorContext::Params & ActionView::params() const { return ctx_.params; }
+const BehaviorContext::Params & ActionView::params() const {return ctx_.params;}
 
 const std::optional<TrackedObject> & ActionView::leadingVehicle() const
 {
   return ctx_.leading_vehicle;
 }
 
-double ActionView::distanceToTrafficLight() const { return ctx_.distance_to_traffic_light; }
+double ActionView::distanceToTrafficLight() const {return ctx_.distance_to_traffic_light;}
 
-uint8_t ActionView::relevantTrafficLightState() const { return ctx_.relevant_traffic_light_state; }
+uint8_t ActionView::relevantTrafficLightState() const {return ctx_.relevant_traffic_light_state;}
+
+bool ActionView::stableLeadingVehicle() const {return ctx_.stable_leading_vehicle_detected;}
+
+bool ActionView::stableTrafficLightStop() const {return ctx_.stable_traffic_light_stop;}
+
+double ActionView::egoSpeed() const {return ctx_.egoSpeed();}
 
 }  // namespace behavior_planner

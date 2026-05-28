@@ -1,3 +1,6 @@
+// Copyright 2026 Abdelrahman Eldesouky
+// SPDX-License-Identifier: MIT
+
 #ifndef BEHAVIOR_PLANNER__BEHAVIOR_PLANNER_NODE_HPP_
 #define BEHAVIOR_PLANNER__BEHAVIOR_PLANNER_NODE_HPP_
 
@@ -5,19 +8,19 @@
 #include <behaviortree_cpp/bt_factory.h>
 #include <behaviortree_cpp/loggers/groot2_publisher.h>
 
-#include <carla_msgs/msg/carla_traffic_light_info_list.hpp>
-#include <carla_msgs/msg/carla_traffic_light_status_list.hpp>
 #include <cstdint>
-#include <derived_object_msgs/msg/object_array.hpp>
 #include <memory>
-#include <nav_msgs/msg/odometry.hpp>
-#include <planning_msgs/msg/behavior_command.hpp>
-#include <rclcpp/rclcpp.hpp>
 #include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include <carla_msgs/msg/carla_traffic_light_info_list.hpp>
+#include <carla_msgs/msg/carla_traffic_light_status_list.hpp>
+#include <derived_object_msgs/msg/object_array.hpp>
+#include <nav_msgs/msg/odometry.hpp>
+#include <planning_msgs/msg/behavior_command.hpp>
+#include <rclcpp/rclcpp.hpp>
 #include "behavior_planner/behavior_context.hpp"
 #include "planning_msgs/msg/route.hpp"
 
@@ -251,7 +254,7 @@ private:
    *
    * @note Accessed together with ctx_->mtx.
    */
-  std::unordered_map<uint32_t, std::pair<double, double>> tl_position_map_;
+  std::unordered_map<uint32_t, std::pair<double, double>> tl_stop_line_map_;
 
   /**
    * @brief Register a custom BehaviorTree.CPP node type.

@@ -4,7 +4,7 @@
 
 This package implements the behavior planning layer for the autonomous driving planning stack.
 
-It selects the high-level driving behavior that should be executed by the downstream local planner and velocity planner.
+It decides the lateral maneuver (keep lane or avoid a parked car) and the speed and stop constraints that the downstream local planner and velocity profiler must respect.
 
 The behavior planner uses:
 
@@ -21,26 +21,14 @@ Published output:
 
 ## Purpose
 
-The goal of this task is to decide what the vehicle should do next at the behavior level.
+The behavior planner turns the current situation into two kinds of output:
 
-The behavior planner is responsible for selecting between:
+- a lateral maneuver, which is an exclusive choice: keep the lane, or avoid a static obstacle
+- longitudinal constraints, which combine: a speed limit and a list of stops
 
-- lane following
-- following a moving leading vehicle
-- avoiding a static leading obstacle
-- waiting behind a static obstacle
-- stopping at a red or yellow traffic light
+Constraints combine because several can be active at once. A red light and a car stopped before the stop line are both real; the planner reports both and the nearer stop wins. Speed limits combine by taking the minimum, so whichever behavior is most restrictive binds.
 
-It does not generate the final geometric trajectory.
-
-It does not perform:
-
-- global route search
-- Hybrid A* planning
-- velocity profile generation
-- low-level trajectory tracking
-
-Those responsibilities are handled by the mission planner, local planner, velocity profile generator, and controller.
+It does not generate the final geometric trajectory, search the global route, run Hybrid A*, generate the velocity profile or track the trajectory. Those are handled by the mission planner, local planner, velocity profiler and controller.
 
 ## System Design
 
@@ -62,9 +50,9 @@ BehaviorContext
         ↓
 BehaviorTree.CPP Main Tree
         ↓
-Selected BehaviorCommand
+BehaviorCommand (maneuver + speed limit + stops)
         ↓
-Local Planner / Velocity Planner
+Local Planner / Velocity Profiler
 ```
 
 ## Behavior planner node
@@ -129,156 +117,87 @@ Condition and action nodes access the context through two narrow view classes ra
 - **`ConditionView`**: read-only access to all context fields, plus named mutators for avoidance latch state only. Prevents conditions from accidentally writing fields they don't own.
 - **`ActionView`**: write access to `current_command` only, plus read access to the small set of fields actions need to populate it. Prevents actions from writing any other context field.
 
-## Behavior Tree
+## Behavior tree
 
-The behavior tree is defined in:
-
-- `behavior_trees/main_tree.xml`
-
-The tree uses a priority-ordered fallback structure.
-
-Priority order:
-
-1. Controlled T-junction / traffic light handling
-2. Avoid static leading vehicle
-3. Wait behind static obstacle
-4. Follow moving leading vehicle
-5. Follow lane
-
-Tree structure:
+The tree is defined in `behavior_trees/main_tree.xml`:
 
 ```text
-BehaviorRoot
-├── ControlledTJunctionHandling
-│   ├── IsAtTJunction
-│   ├── IsTrafficLightRedOrYellow
-│   └── StopAtTrafficLight
-├── AvoidStaticLeadingVehicle
-│   ├── IsLeadingVehicleDetected
-│   ├── IsLeadingVehicleStatic
-│   ├── IsAvoidancePossible
-│   └── RequestAvoidance
-├── WaitBehindStaticObstacle
-│   ├── IsLeadingVehicleDetected
-│   ├── IsLeadingVehicleStatic
-│   └── WaitBehindObstacle
-├── FollowLeadingVehicle
-│   ├── IsLeadingVehicleDetected
-│   ├── IsLeadingVehicleMoving
-│   └── FollowLeadingVehicle
-└── FollowLane
+BehaviorRoot (Sequence)
+├── LateralManeuver (Fallback: exactly one applies)
+│   ├── AvoidStaticObstacle (Sequence)
+│   │   ├── IsLeadingVehicleDetected
+│   │   ├── IsLeadingVehicleStatic
+│   │   ├── IsClearOfJunction
+│   │   ├── IsAvoidancePossible
+│   │   └── RequestAvoidance
+│   └── KeepLane
+└── LongitudinalConstraints (Sequence: every node always runs)
+    ├── ApplyTrafficLightConstraint
+    └── ApplyLeadVehicleConstraint
 ```
 
-The fallback tree ensures that safety-critical behaviors have higher priority than normal lane following.
+Before each tick the node resets the command to "keep lane at `normal_speed`, no stops". Nodes only tighten it: they lower the speed limit or add stops. After the tick the node sets `reason` to the binding constraint (the nearest stop, otherwise the speed limit) and publishes.
 
-## Condition Nodes
+An earlier version used one priority Fallback for everything (traffic light, avoid, wait, follow, lane), which picked a single behavior per tick. That hid constraints from lower branches: a red light hid a car stopped before the stop line, and a car queued at a red light could be treated as a parked car to overtake.
 
-Condition nodes read the shared behavior context via `ConditionView` and return `SUCCESS` or `FAILURE`.
+## Condition nodes
 
-Main files:
+Condition nodes read the context through `ConditionView` and return `SUCCESS` or `FAILURE` (`include/behavior_planner/conditions.hpp`, `src/conditions.cpp`).
 
-- `include/behavior_planner/conditions.hpp`
-- `src/conditions.cpp`
+| Condition                  | Purpose                                                                                      |
+| -------------------------- | -------------------------------------------------------------------------------------------- |
+| `IsLeadingVehicleDetected` | A stable leading object exists ahead on the route                                            |
+| `IsLeadingVehicleStatic`   | The leading object is confirmed static                                                       |
+| `IsClearOfJunction`        | No relevant traffic light within `avoidance_junction_clearance` (a latched avoidance is kept) |
+| `IsAvoidancePossible`      | Obstacle within `avoidance_trigger_distance` with enough runway; owns the avoidance latch, stall detection and release, and cancels the pass if the obstacle starts moving before the ego has left its lane |
 
-Implemented condition nodes:
+## Action nodes
 
-| Condition                     | Purpose                                                                           |
-| ----------------------------- | --------------------------------------------------------------------------------- |
-| `IsAtTJunction`             | Checks if the ego vehicle is near a relevant controlled junction or traffic light |
-| `IsTrafficLightRedOrYellow` | Checks if the stable relevant traffic light state requires stopping               |
-| `IsLeadingVehicleDetected`  | Checks if a stable leading object exists ahead on the route                       |
-| `IsLeadingVehicleStatic`    | Checks if the leading object is confirmed static                                  |
-| `IsLeadingVehicleMoving`    | Checks if the leading object is moving                                            |
-| `IsAvoidancePossible`       | Checks if there is enough distance to request avoidance                           |
+Action nodes write the command through `ActionView` (`include/behavior_planner/actions.hpp`, `src/actions.cpp`). The combination rules are plain functions in `include/behavior_planner/constraints.hpp`, unit-tested in `tests/test_constraints.cpp`.
 
-## Action Nodes
+| Action                        | Effect on the command                                                                 |
+| ----------------------------- | ------------------------------------------------------------------------------------- |
+| `RequestAvoidance`            | maneuver = avoid; speed limit lowered to `avoidance_speed`                             |
+| `KeepLane`                    | maneuver = lane follow                                                                 |
+| `ApplyTrafficLightConstraint` | stop the front bumper `stop_line_margin` before the stop line when red, or yellow and stoppable at `yellow_stop_decel` |
+| `ApplyLeadVehicleConstraint`  | stopped leader: stop `standstill_gap` behind it; moving leader: speed limit `v_lead + gain × (gap − desired)`, stop only below the RSS safe gap |
 
-Action nodes write the selected behavior command via `ActionView`.
+## Behavior command
 
-Main files:
+`planning_msgs/msg/BehaviorCommand`:
 
-- `include/behavior_planner/actions.hpp`
-- `src/actions.cpp`
+| Field         | Meaning                                                                        |
+| ------------- | ------------------------------------------------------------------------------ |
+| `maneuver`    | `MANEUVER_LANE_FOLLOW` or `MANEUVER_AVOID_OBSTACLE`                            |
+| `speed_limit` | Upper bound on speed everywhere on the path [m/s]; minimum of all active limits |
+| `stops`       | All active stops (`planning_msgs/StopConstraint`: distance ahead + reason)     |
+| `reason`      | The binding constraint, for logs                                               |
 
-Implemented action nodes:
+Stop reasons are the `REASON_*` constants of `StopConstraint`, shared by both planners.
 
-| Action                   | Behavior command                               |
-| ------------------------ | ---------------------------------------------- |
-| `StopAtTrafficLight`   | Stop for red or yellow traffic light           |
-| `RequestAvoidance`     | Request static obstacle avoidance              |
-| `WaitBehindObstacle`   | Stop and wait behind a static obstacle         |
-| `FollowLeadingVehicle` | Follow a moving leading vehicle with speed cap |
-| `FollowLane`           | Normal lane following                          |
+## Leading vehicle and following
 
-## Behavior Modes
+Objects from CARLA are filtered by ego radius, forward distance, detection range and lateral distance to the route; the closest valid object ahead is the leading vehicle.
 
-The package maps the selected behavior to `planning_msgs/msg/BehaviorCommand`.
+Following uses a constant time gap, `desired = standstill_gap + time_gap × ego speed`. A stopped leader (below `static_speed_threshold`) gets a stop point `standstill_gap` between bumpers behind it. A moving leader is followed by speed: `limit = v_lead + follow_gap_gain × (bumper_gap − desired)`, so the gap converges to the time gap. A stop behind a moving leader is added only when the gap falls below the RSS safe distance, `standstill_gap + v_e·ρ + v_e² / (2 a_ego) − v_l² / (2 a_lead)` (`follow_reaction_time`, `follow_ego_brake_decel`, `follow_leader_brake_decel`). Keeping a stop behind a moving leader at all times made the speed profile cap the speed at what still allowed stopping there, and the gap settled at 13.4 m instead of 9 m at 4 m/s in CARLA.
 
-Behavior values:
-
-| Value | Mode                       |
-| ----: | -------------------------- |
-|     0 | `FOLLOW_LANE`            |
-|     1 | `FOLLOW_LEADING_VEHICLE` |
-|     2 | `AVOID_STATIC_OBSTACLE`  |
-|     3 | `STOP_AT_TRAFFIC_LIGHT`  |
-|     4 | `WAIT_BEHIND_OBSTACLE`   |
-
-Each command includes:
-
-- header
-- behavior mode
-- target speed
-- safe distance
-- reason string
-
-## Leading vehicle detection
-
-Objects are received from CARLA and converted into simplified tracked objects.
-
-The planner filters objects using:
-
-- ego filter radius
-- forward distance from ego
-- detection range
-- lateral distance to the global route
-- object speed
-
-The closest valid object ahead of the ego vehicle is selected as the leading vehicle.
-
-A moving leading vehicle triggers following behavior.
-
-A static leading vehicle triggers either avoidance or waiting, depending on avoidance feasibility.
+While the avoidance maneuver is active, the leading object is the obstacle being passed, so no lead-vehicle stop is added for it.
 
 ## Static obstacle handling
 
-Static obstacles are detected using a speed threshold.
-
-If the leading object speed is below `static_speed_threshold`, it is treated as static after hysteresis confirmation.
-
-If avoidance is enabled and the object is far enough ahead, the behavior planner requests avoidance.
-
-If avoidance is not possible, the behavior planner commands the vehicle to wait behind the obstacle.
+A leading object slower than `static_speed_threshold` is treated as static once it has stayed that way for `static_obstacle_confirm_ticks` (3 s). A car that has only just braked is traffic, not a parked obstacle: with the earlier 0.5 s confirmation the ego started overtaking a lead car that had braked hard in front of it in CARLA. If avoidance is enabled, the obstacle is within `avoidance_trigger_distance` (inside the local planner's 30 m obstacle horizon) with enough runway, and no traffic light stop line is within `avoidance_junction_clearance`, the planner requests avoidance. Otherwise the lane is kept and the lead-vehicle stop holds the ego behind the obstacle. If the obstacle pulls away before the ego has left its lane, the pass is cancelled and the ego follows it.
 
 ## Traffic light handling
 
-Traffic light behavior uses two CARLA inputs:
+The node fuses traffic light status and info by ID. Each CARLA light has a trigger volume placed on the lane it controls, centered on the stop line; the bridge reports its center in the light's frame, and the node turns it into a map-frame stop line (`route_geometry.hpp`). The pole itself usually stands several metres past the line (7.3 m for light 31 in Town01), which is why stopping at the pole put the car inside the junction.
 
-- traffic light status
-- traffic light info / position
+The relevant light is the one whose stop line lies on the route (within 1.5 m of it), ahead of the front bumper and within `traffic_light_detection_distance`, measured along the route. Lights for other approaches of the same junction are a lane or more away from the route and never match, and the light stays selected while the ego waits at the line. (The earlier selection used the pole position inside a heading cone; once the car stopped next to the pole the light dropped out of the cone, the stop released and the car ran the red in CARLA.) Two lines within 1 m of each other count as one, and the most restrictive state wins.
 
-The node fuses both streams by traffic light ID.
+- Red: stop with the front bumper `stop_line_margin` before the line.
+- Yellow: stop only if `v² / (2 · yellow_stop_decel)` fits before that point; otherwise proceed (dilemma zone).
+- Green or unknown: no stop.
 
-The relevant traffic light is selected using:
-
-- forward position relative to ego
-- distance to ego
-- ego heading cone
-- lateral proximity to the route
-
-Red and yellow lights produce a stop behavior after hysteresis confirmation.
-
-Green or unknown lights allow the behavior tree to continue to the lower-priority branches.
+The status topic is latched and only published when a light changes, so the node subscribes to it with transient-local durability; a volatile subscription saw no state at all until the next change.
 
 ## Hysteresis
 
@@ -321,7 +240,7 @@ Use Groot2 to visualize which branch of the tree is active while the vehicle is 
 | -------------------------------- | ---------------------------------------------- | ------------------------- |
 | `/mission_planner/route`       | `planning_msgs/msg/Route`                    | Global route from the mission planner  |
 | `/carla/ego_vehicle/odometry`  | `nav_msgs/msg/Odometry`                      | Current ego vehicle state |
-| `/carla/objects`               | `derived_object_msgs/msg/ObjectArray`        | CARLA detected objects    |
+| `/carla/ego_vehicle/objects`   | `derived_object_msgs/msg/ObjectArray`        | CARLA detected objects    |
 | `/carla/traffic_lights/status` | `carla_msgs/msg/CarlaTrafficLightStatusList` | Traffic light states      |
 | `/carla/traffic_lights/info`   | `carla_msgs/msg/CarlaTrafficLightInfoList`   | Traffic light positions   |
 
@@ -329,7 +248,7 @@ Use Groot2 to visualize which branch of the tree is active while the vehicle is 
 
 | Topic                                  | Type                                  | Description                               |
 | -------------------------------------- | ------------------------------------- | ----------------------------------------- |
-| `/behavior_planner/behavior_command` | `planning_msgs/msg/BehaviorCommand` | Selected behavior for downstream planners |
+| `/behavior_planner/behavior_command` | `planning_msgs/msg/BehaviorCommand` | Maneuver, speed limit and stops for downstream planners |
 
 ## Parameters
 
@@ -342,18 +261,27 @@ Important parameters:
 | Parameter                              |  Default | Description                                   |
 | -------------------------------------- | -------: | --------------------------------------------- |
 | `tick_rate_hz`                       | `10.0` | Behavior tree tick rate                       |
-| `normal_speed`                       |  `8.0` | Target speed for lane following               |
-| `following_speed`                    |  `4.0` | Speed cap when following a moving vehicle     |
-| `avoidance_speed`                    |  `3.0` | Speed target during avoidance                 |
-| `leading_vehicle_detection_distance` | `20.0` | Maximum forward detection distance            |
-| `safe_following_distance`            | `10.0` | Desired following gap                         |
+| `normal_speed`                       |  `8.0` | Speed limit when nothing else applies         |
+| `avoidance_speed`                    |  `3.0` | Speed limit during avoidance                  |
+| `leading_vehicle_detection_distance` | `40.0` | Maximum forward detection distance (center to center) [m] |
+| `ego_length`                         |  `2.3` | Ego bumper-to-bumper length [m]               |
+| `standstill_gap`                     |  `3.0` | Bumper gap kept behind a stopped leader [m]   |
+| `time_gap`                           |  `1.5` | Following time headway [s]                    |
+| `follow_gap_gain`                    |  `0.3` | Speed per metre of gap error [1/s]            |
+| `follow_reaction_time`               |  `0.5` | RSS response time [s]                         |
+| `follow_ego_brake_decel`             |  `3.0` | Ego braking RSS assumes [m/s²]                |
+| `follow_leader_brake_decel`          |  `8.0` | Hardest leader braking RSS assumes [m/s²]     |
+| `yellow_stop_decel`                  |  `3.0` | Stop on yellow only if this is enough [m/s²]  |
+| `avoidance_junction_clearance`       | `30.0` | No new avoidance this close to a light [m]    |
 | `route_lateral_threshold`            |  `3.5` | Maximum lateral distance from route           |
 | `static_speed_threshold`             |  `0.5` | Speed below which an object is static         |
 | `ego_filter_radius`                  |  `2.5` | Radius used to ignore ego self-detections     |
-| `junction_detection_distance`        | `12.0` | Distance threshold for traffic light handling |
-| `traffic_light_stop_distance`        | `10.0` | Desired stop distance near traffic light      |
+| `traffic_light_detection_distance`   | `45.0` | Look for stop lines this far along the route [m] |
+| `stop_line_margin`                   |  `1.0` | Front bumper stops this far before the line [m] |
 | `enable_avoidance`                   | `true` | Enables static obstacle avoidance requests    |
 | `minimum_avoidance_distance`         |  `3.0` | Minimum runway distance for avoidance         |
+| `avoidance_trigger_distance`         | `25.0` | Request a pass only this close to the obstacle [m] |
+| `static_obstacle_confirm_ticks`      |   `30` | Ticks a leader must stay stopped before it counts as parked |
 | `road_boundary_margin`               |  `0.5` | Safety margin from road edge                  |
 | `goal_reached_threshold`             |  `3.0` | Distance to route end considered goal reached |
 
@@ -372,14 +300,23 @@ behavior_planner/
 │   ├── actions.hpp
 │   ├── behavior_context.hpp
 │   ├── behavior_planner_node.hpp
-│   └── conditions.hpp
+│   ├── conditions.hpp
+│   ├── constraints.hpp
+│   └── route_geometry.hpp
 ├── launch/
 │   └── behavior_planner.launch.py
-└── src/
-    ├── actions.cpp
-    ├── behavior_context.cpp
-    ├── behavior_planner_node.cpp
-    └── conditions.cpp
+├── src/
+│   ├── actions.cpp
+│   ├── behavior_context.cpp
+│   ├── behavior_planner_node.cpp
+│   ├── conditions.cpp
+│   ├── constraints.cpp
+│   └── route_geometry.cpp
+└── tests/
+    ├── test_constraints.cpp
+    ├── test_traffic_light.cpp
+    ├── fake_moving_vehicle.py
+    └── fake_static_obstacle.py
 ```
 
 ## Dependencies
@@ -446,7 +383,7 @@ ros2 launch behavior_planner behavior_planner.launch.py
 5. Use the `2D Goal Pose` tool to publish a goal.
 6. Confirm that `/mission_planner/route` is published.
 7. Launch the behavior planner.
-8. Echo `/behavior_planner/behavior_command` to inspect the selected behavior.
+8. Echo `/behavior_planner/behavior_command` to inspect the maneuver, speed limit and stops.
 
 Useful command:
 
@@ -459,8 +396,8 @@ ros2 topic echo /behavior_planner/behavior_command
 Check object input:
 
 ```bash
-ros2 topic info /carla/objects -v
-ros2 topic echo /carla/objects --once
+ros2 topic info /carla/ego_vehicle/objects -v
+ros2 topic echo /carla/ego_vehicle/objects --once
 ```
 
 Check traffic light inputs:
@@ -470,40 +407,20 @@ ros2 topic echo /carla/traffic_lights/status --once
 ros2 topic echo /carla/traffic_lights/info --once
 ```
 
-Check selected behavior:
+Check the behavior command:
 
 ```bash
 ros2 topic echo /behavior_planner/behavior_command
 ```
 
-## Expected Behavior
+## Expected behavior
 
-Normal case:
-
-```text
-No obstacle + no red/yellow traffic light → FOLLOW_LANE
-```
-
-Moving leading vehicle:
-
-```text
-Vehicle ahead + speed >= static threshold → FOLLOW_LEADING_VEHICLE
-```
-
-Static obstacle with enough distance:
-
-```text
-Static obstacle ahead + avoidance enabled + enough runway → AVOID_STATIC_OBSTACLE
-```
-
-Static obstacle without enough distance:
-
-```text
-Static obstacle ahead + avoidance not possible → WAIT_BEHIND_OBSTACLE
-```
-
-Red or yellow traffic light:
-
-```text
-Relevant traffic light ahead + red/yellow stable → STOP_AT_TRAFFIC_LIGHT
-```
+| Situation                                            | Maneuver    | Speed limit       | Stops (nearest binds)            |
+| ---------------------------------------------------- | ----------- | ----------------- | -------------------------------- |
+| Nothing ahead, no red/yellow light                   | lane follow | `normal_speed`    | none                             |
+| Moving leader inside the time gap                    | lane follow | below leader speed | none unless below the RSS gap   |
+| Parked car, no light within the clearance            | avoid       | `avoidance_speed` | none for that car                |
+| Parked car, avoidance impossible or near a light     | lane follow | `normal_speed`    | behind the car                   |
+| Red light                                            | lane follow | `normal_speed`    | 1 m before the stop line         |
+| Red light with a car stopped before the line         | lane follow | `normal_speed`    | at the line and behind the car   |
+| Yellow light too close to stop comfortably           | lane follow | `normal_speed`    | none (proceed)                   |

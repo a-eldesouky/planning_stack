@@ -21,6 +21,8 @@ set(SOURCES
   src/behavior_planner_node.cpp
   src/conditions.cpp
   src/actions.cpp
+  src/constraints.cpp
+  src/route_geometry.cpp
 )
 
 add_executable(behavior_planner_node ${SOURCES})
@@ -41,6 +43,18 @@ ament_target_dependencies(behavior_planner_node
   carla_msgs
   derived_object_msgs
 )
+
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_constraints tests/test_constraints.cpp src/constraints.cpp)
+  target_include_directories(test_constraints PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  ament_target_dependencies(test_constraints planning_msgs)
+
+  ament_add_gtest(test_traffic_light tests/test_traffic_light.cpp
+    src/behavior_context.cpp src/route_geometry.cpp)
+  target_include_directories(test_traffic_light PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  ament_target_dependencies(test_traffic_light planning_msgs nav_msgs geometry_msgs)
+endif()
 
 install(TARGETS behavior_planner_node
   DESTINATION lib/${PROJECT_NAME}

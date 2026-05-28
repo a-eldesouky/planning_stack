@@ -1,7 +1,9 @@
+// Copyright 2026 Abdelrahman Eldesouky
+// SPDX-License-Identifier: MIT
+
 #include "behavior_planner/behavior_planner_node.hpp"
 
 #include <algorithm>
-#include <ament_index_cpp/get_package_share_directory.hpp>
 #include <chrono>
 #include <cmath>
 #include <exception>
@@ -9,8 +11,11 @@
 #include <mutex>
 #include <utility>
 
+#include <ament_index_cpp/get_package_share_directory.hpp>
 #include "behavior_planner/actions.hpp"
 #include "behavior_planner/conditions.hpp"
+#include "behavior_planner/constraints.hpp"
+#include "behavior_planner/route_geometry.hpp"
 
 using namespace std::chrono_literals;
 
@@ -38,7 +43,7 @@ void BehaviorPlannerNode::declareAndLoadParams()
   // Topic parameters.
   declare_parameter<std::string>("global_route_topic", "/mission_planner/route");
   declare_parameter<std::string>("odometry_topic", "/carla/ego_vehicle/odometry");
-  declare_parameter<std::string>("objects_topic", "/fake/objects");
+  declare_parameter<std::string>("objects_topic", "/carla/ego_vehicle/objects");
   declare_parameter<std::string>("traffic_light_status_topic", "/carla/traffic_lights/status");
   declare_parameter<std::string>("traffic_light_info_topic", "/carla/traffic_lights/info");
   declare_parameter<std::string>("behavior_command_topic", "/behavior_planner/behavior_command");
@@ -51,17 +56,25 @@ void BehaviorPlannerNode::declareAndLoadParams()
 
   // Behavior parameters.
   declare_parameter<double>("normal_speed", 8.0);
-  declare_parameter<double>("following_speed", 4.0);
   declare_parameter<double>("avoidance_speed", 3.0);
-  declare_parameter<double>("leading_vehicle_detection_distance", 30.0);
-  declare_parameter<double>("safe_following_distance", 10.0);
+  declare_parameter<double>("leading_vehicle_detection_distance", 40.0);
+  declare_parameter<double>("ego_length", 2.3);
+  declare_parameter<double>("standstill_gap", 3.0);
+  declare_parameter<double>("time_gap", 1.5);
+  declare_parameter<double>("follow_gap_gain", 0.3);
+  declare_parameter<double>("follow_reaction_time", 0.5);
+  declare_parameter<double>("follow_ego_brake_decel", 3.0);
+  declare_parameter<double>("follow_leader_brake_decel", 8.0);
+  declare_parameter<double>("yellow_stop_decel", 3.0);
+  declare_parameter<double>("avoidance_junction_clearance", 30.0);
   declare_parameter<double>("route_lateral_threshold", 3.5);
   declare_parameter<double>("static_speed_threshold", 0.5);
   declare_parameter<double>("ego_filter_radius", 2.5);
-  declare_parameter<double>("junction_detection_distance", 15.0);
-  declare_parameter<double>("traffic_light_stop_distance", 12.0);
+  declare_parameter<double>("traffic_light_detection_distance", 45.0);
+  declare_parameter<double>("stop_line_margin", 1.0);
   declare_parameter<bool>("enable_avoidance", true);
   declare_parameter<double>("minimum_avoidance_distance", 5.0);
+  declare_parameter<double>("avoidance_trigger_distance", 25.0);
   declare_parameter<double>("road_boundary_margin", 0.5);
   declare_parameter<double>("goal_reached_threshold", 2.0);
 
@@ -83,18 +96,28 @@ void BehaviorPlannerNode::declareAndLoadParams()
 
   auto & params = ctx_->params;
   params.normal_speed = get_parameter("normal_speed").as_double();
-  params.following_speed = get_parameter("following_speed").as_double();
   params.avoidance_speed = get_parameter("avoidance_speed").as_double();
   params.leading_vehicle_detection_distance =
     get_parameter("leading_vehicle_detection_distance").as_double();
-  params.safe_following_distance = get_parameter("safe_following_distance").as_double();
+  params.ego_length = get_parameter("ego_length").as_double();
+  params.standstill_gap = get_parameter("standstill_gap").as_double();
+  params.time_gap = get_parameter("time_gap").as_double();
+  params.follow_gap_gain = get_parameter("follow_gap_gain").as_double();
+  params.follow_reaction_time = get_parameter("follow_reaction_time").as_double();
+  params.follow_ego_brake_decel = get_parameter("follow_ego_brake_decel").as_double();
+  params.follow_leader_brake_decel = get_parameter("follow_leader_brake_decel").as_double();
+  params.yellow_stop_decel = get_parameter("yellow_stop_decel").as_double();
+  params.avoidance_junction_clearance =
+    get_parameter("avoidance_junction_clearance").as_double();
   params.route_lateral_threshold = get_parameter("route_lateral_threshold").as_double();
   params.static_speed_threshold = get_parameter("static_speed_threshold").as_double();
   params.ego_filter_radius = get_parameter("ego_filter_radius").as_double();
-  params.junction_detection_distance = get_parameter("junction_detection_distance").as_double();
-  params.traffic_light_stop_distance = get_parameter("traffic_light_stop_distance").as_double();
+  params.traffic_light_detection_distance =
+    get_parameter("traffic_light_detection_distance").as_double();
+  params.stop_line_margin = get_parameter("stop_line_margin").as_double();
   params.enable_avoidance = get_parameter("enable_avoidance").as_bool();
   params.minimum_avoidance_distance = get_parameter("minimum_avoidance_distance").as_double();
+  params.avoidance_trigger_distance = get_parameter("avoidance_trigger_distance").as_double();
   params.road_boundary_margin = get_parameter("road_boundary_margin").as_double();
   params.goal_reached_threshold = get_parameter("goal_reached_threshold").as_double();
 
@@ -125,8 +148,10 @@ void BehaviorPlannerNode::createSubscriptions()
   objects_sub_ = create_subscription<derived_object_msgs::msg::ObjectArray>(
     objects_topic_, rclcpp::QoS(10), std::bind(&BehaviorPlannerNode::objectsCallback, this, _1));
 
+  // The bridge publishes light status only when a light changes, latched. A volatile
+  // subscription would miss the current state and stay blind until the next change.
   tl_status_sub_ = create_subscription<carla_msgs::msg::CarlaTrafficLightStatusList>(
-    tl_status_topic_, rclcpp::QoS(10),
+    tl_status_topic_, rclcpp::QoS(10).transient_local().reliable(),
     std::bind(&BehaviorPlannerNode::trafficLightStatusCallback, this, _1));
 
   tl_info_sub_ = create_subscription<carla_msgs::msg::CarlaTrafficLightInfoList>(
@@ -142,18 +167,15 @@ void BehaviorPlannerNode::createPublisher()
 
 void BehaviorPlannerNode::registerBTNodes()
 {
-  registerBTNode<IsAtTJunction>("IsAtTJunction");
-  registerBTNode<IsTrafficLightRedOrYellow>("IsTrafficLightRedOrYellow");
   registerBTNode<IsLeadingVehicleDetected>("IsLeadingVehicleDetected");
   registerBTNode<IsLeadingVehicleStatic>("IsLeadingVehicleStatic");
-  registerBTNode<IsLeadingVehicleMoving>("IsLeadingVehicleMoving");
+  registerBTNode<IsClearOfJunction>("IsClearOfJunction");
   registerBTNode<IsAvoidancePossible>("IsAvoidancePossible");
 
-  registerBTNode<StopAtTrafficLight>("StopAtTrafficLight");
   registerBTNode<RequestAvoidance>("RequestAvoidance");
-  registerBTNode<WaitBehindObstacle>("WaitBehindObstacle");
-  registerBTNode<FollowLeadingVehicle>("FollowLeadingVehicle");
-  registerBTNode<FollowLane>("FollowLane");
+  registerBTNode<KeepLane>("KeepLane");
+  registerBTNode<ApplyTrafficLightConstraint>("ApplyTrafficLightConstraint");
+  registerBTNode<ApplyLeadVehicleConstraint>("ApplyLeadVehicleConstraint");
 
   RCLCPP_INFO(get_logger(), "Behavior tree nodes registered");
 }
@@ -268,7 +290,8 @@ void BehaviorPlannerNode::trafficLightInfoCallback(
   std::lock_guard<std::mutex> lock(ctx_->mtx);
 
   for (const auto & info : msg->traffic_lights) {
-    tl_position_map_[info.id] = {info.transform.position.x, info.transform.position.y};
+    const auto line = trafficLightStopLine(info.transform, info.trigger_volume.center);
+    tl_stop_line_map_[info.id] = {line.x, line.y};
   }
 
   fuseTrafficLights();
@@ -329,19 +352,18 @@ void BehaviorPlannerNode::fuseTrafficLights()
   ctx_->traffic_lights.reserve(tl_status_map_.size());
 
   for (const auto & [id, state] : tl_status_map_) {
-    const auto pos_it = tl_position_map_.find(id);
+    const auto line_it = tl_stop_line_map_.find(id);
 
-    // Status without position cannot be used for distance-based behavior.
-    if (pos_it == tl_position_map_.end()) {
+    // Status without a stop line cannot be used for distance-based behavior.
+    if (line_it == tl_stop_line_map_.end()) {
       continue;
     }
 
     TrafficLightEntry entry;
     entry.id = id;
     entry.state = state;
-    entry.x = pos_it->second.first;
-    entry.y = pos_it->second.second;
-    entry.z = 0.0;
+    entry.stop_line_x = line_it->second.first;
+    entry.stop_line_y = line_it->second.second;
 
     ctx_->traffic_lights.push_back(entry);
   }
@@ -373,8 +395,8 @@ void BehaviorPlannerNode::tick()
     }
     // Clear stale objects if publisher has stopped sending messages.
     // Without this, the last received ObjectArray stays in ctx_->objects forever,
-    // causing the vehicle to remain in WAIT_BEHIND_OBSTACLE even after the obstacle
-    // disappears (publisher terminated).
+    // so the vehicle would keep stopping behind an obstacle that has disappeared
+    // (publisher terminated).
     {
       if (objects_ever_received_) {
         const double age = (now() - last_objects_stamp_).seconds();
@@ -390,6 +412,10 @@ void BehaviorPlannerNode::tick()
     ctx_->updateLeadingVehicle();
     ctx_->updateRelevantTrafficLight();
     ctx_->updateHysteresis();
+
+    // Every tick starts from "keep lane at the nominal speed, no stops"; the tree only
+    // tightens it (minimum speed, extra stops).
+    constraints::reset(ctx_->current_command, ctx_->params.normal_speed);
   }  // lock released: callbacks unblocked
 
   // BT walk: no lock
@@ -401,6 +427,7 @@ void BehaviorPlannerNode::tick()
     std::lock_guard<std::mutex> lock(ctx_->mtx);
     cmd = ctx_->current_command;
   }
+  constraints::finalizeReason(cmd);
 
   cmd.header.stamp = now();
   cmd.header.frame_id = "map";

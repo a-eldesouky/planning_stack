@@ -1,13 +1,17 @@
+// Copyright 2026 Abdelrahman Eldesouky
+// SPDX-License-Identifier: MIT
+
 #ifndef BEHAVIOR_PLANNER__CONDITIONS_HPP_
 #define BEHAVIOR_PLANNER__CONDITIONS_HPP_
 
 #include <behaviortree_cpp/behavior_tree.h>
 
 #include <memory>
+#include <string>
+#include <utility>
+
 #include <rclcpp/clock.hpp>
 #include <rclcpp/rclcpp.hpp>
-#include <string>
-
 #include "behavior_planner/behavior_context.hpp"
 
 namespace behavior_planner
@@ -53,76 +57,13 @@ public:
    *
    * @return Empty port list.
    */
-  static BT::PortsList providedPorts() { return {}; }
+  static BT::PortsList providedPorts() {return {};}
 
 protected:
   std::shared_ptr<BehaviorContext> ctx_;  ///< Kept alive; use view_ in tick() implementations.
   ConditionView view_;  ///< Narrow interface: read ctx, write only avoidance state.
   rclcpp::Logger logger_;
   rclcpp::Clock::SharedPtr clock_;
-};
-
-/**
- * @brief Condition node that checks whether the ego vehicle is near a
- * controlled junction.
- *
- * Controlled T-junction handling is detected using the
- * nearest relevant traffic light distance.
- */
-class IsAtTJunction : public ConditionBase
-{
-public:
-  /**
-   * @brief Construct the IsAtTJunction condition node.
-   *
-   * @param name BehaviorTree.CPP node name.
-   * @param config BehaviorTree.CPP node configuration.
-   * @param ctx Shared behavior context.
-   * @param logger ROS 2 logger.
-   * @param clock ROS 2 clock.
-   */
-  IsAtTJunction(
-    const std::string & name, const BT::NodeConfig & config, std::shared_ptr<BehaviorContext> ctx,
-    rclcpp::Logger logger, rclcpp::Clock::SharedPtr clock);
-
-  /**
-   * @brief Evaluate whether the ego vehicle is near a controlled junction.
-   *
-   * @return BT::NodeStatus::SUCCESS if the ego vehicle is near a controlled
-   * junction, otherwise BT::NodeStatus::FAILURE.
-   */
-  BT::NodeStatus tick() override;
-};
-
-/**
- * @brief Condition node that checks whether the relevant traffic light is red
- * or yellow.
- *
- * This condition is used to trigger stopping behavior at controlled junctions.
- */
-class IsTrafficLightRedOrYellow : public ConditionBase
-{
-public:
-  /**
-   * @brief Construct the IsTrafficLightRedOrYellow condition node.
-   *
-   * @param name BehaviorTree.CPP node name.
-   * @param config BehaviorTree.CPP node configuration.
-   * @param ctx Shared behavior context.
-   * @param logger ROS 2 logger.
-   * @param clock ROS 2 clock.
-   */
-  IsTrafficLightRedOrYellow(
-    const std::string & name, const BT::NodeConfig & config, std::shared_ptr<BehaviorContext> ctx,
-    rclcpp::Logger logger, rclcpp::Clock::SharedPtr clock);
-
-  /**
-   * @brief Evaluate the current relevant traffic light state.
-   *
-   * @return BT::NodeStatus::SUCCESS for red/yellow traffic light states,
-   * otherwise BT::NodeStatus::FAILURE.
-   */
-  BT::NodeStatus tick() override;
 };
 
 /**
@@ -190,33 +131,20 @@ public:
 };
 
 /**
- * @brief Condition node that checks whether the detected leading vehicle is
- * moving.
+ * @brief Condition: the ego is far enough from a traffic light (junction) to start avoiding.
  *
- * A moving leading vehicle triggers vehicle-following behavior.
+ * Overtaking near a junction, or past a car queued at a red light, is not allowed.
+ * Returns SUCCESS while an avoidance maneuver is already latched so it is not
+ * aborted half way; otherwise FAILURE when a relevant traffic light is closer than
+ * avoidance_junction_clearance.
  */
-class IsLeadingVehicleMoving : public ConditionBase
+class IsClearOfJunction : public ConditionBase
 {
 public:
-  /**
-   * @brief Construct the IsLeadingVehicleMoving condition node.
-   *
-   * @param name BehaviorTree.CPP node name.
-   * @param config BehaviorTree.CPP node configuration.
-   * @param ctx Shared behavior context.
-   * @param logger ROS 2 logger.
-   * @param clock ROS 2 clock.
-   */
-  IsLeadingVehicleMoving(
+  IsClearOfJunction(
     const std::string & name, const BT::NodeConfig & config, std::shared_ptr<BehaviorContext> ctx,
     rclcpp::Logger logger, rclcpp::Clock::SharedPtr clock);
 
-  /**
-   * @brief Evaluate whether the detected leading object is moving.
-   *
-   * @return BT::NodeStatus::SUCCESS if the leading object is moving, otherwise
-   * BT::NodeStatus::FAILURE.
-   */
   BT::NodeStatus tick() override;
 };
 

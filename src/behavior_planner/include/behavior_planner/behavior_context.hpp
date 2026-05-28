@@ -1,31 +1,22 @@
+// Copyright 2026 Abdelrahman Eldesouky
+// SPDX-License-Identifier: MIT
+
 #ifndef BEHAVIOR_PLANNER__BEHAVIOR_CONTEXT_HPP_
 #define BEHAVIOR_PLANNER__BEHAVIOR_CONTEXT_HPP_
 
 #include <cstdint>
 #include <limits>
 #include <mutex>
-#include <nav_msgs/msg/odometry.hpp>
 #include <optional>
 #include <string>
 #include <vector>
 
+#include <nav_msgs/msg/odometry.hpp>
 #include "planning_msgs/msg/behavior_command.hpp"
 #include "planning_msgs/msg/route.hpp"
 
 namespace behavior_planner
 {
-
-/**
- * @brief High-level behavior modes selected by the behavior tree.
- */
-enum class BehaviorMode : uint8_t
-{
-  FollowLane = 0,
-  FollowLeadingVehicle = 1,
-  AvoidStaticObstacle = 2,
-  StopAtTrafficLight = 3,
-  WaitBehindObstacle = 4
-};
 
 /**
  * @brief CARLA traffic light states.
@@ -40,19 +31,6 @@ enum class TrafficLightState : uint8_t
   Green = 2,
   Unknown = 3,
 };
-
-/// Convert a BehaviorMode to a human-readable string.
-const char * behaviorModeToString(BehaviorMode mode);
-
-namespace reason
-{
-constexpr const char * kFollowLane = "No higher-priority behavior active";
-constexpr const char * kFollowLeadingVehicle = "Moving leading vehicle ahead";
-constexpr const char * kAvoidStaticObstacle =
-  "Static obstacle on route - avoidance maneuver requested";
-constexpr const char * kStopAtTrafficLight = "Red/yellow traffic light at junction";
-constexpr const char * kWaitBehindObstacle = "Static obstacle ahead - no safe avoidance path";
-}  // namespace reason
 
 /**
  * @brief Simplified tracked object used by the behavior planner.
@@ -77,9 +55,8 @@ struct TrafficLightEntry
 {
   uint32_t id{0};
   uint8_t state{static_cast<uint8_t>(TrafficLightState::Unknown)};
-  double x{0.0};
-  double y{0.0};
-  double z{0.0};
+  double stop_line_x{0.0};  ///< Stop line the light controls, map frame [m]
+  double stop_line_y{0.0};
 };
 
 /**
@@ -101,17 +78,25 @@ public:
   struct Params
   {
     double normal_speed{8.0};
-    double following_speed{4.0};
     double avoidance_speed{3.0};
     double leading_vehicle_detection_distance{30.0};
-    double safe_following_distance{10.0};
+    double ego_length{2.3};        ///< Ego bumper-to-bumper length [m]
+    double standstill_gap{3.0};    ///< Bumper gap kept behind a stopped leader [m]
+    double time_gap{1.5};          ///< Desired following time headway [s]
+    double follow_gap_gain{0.3};            ///< Speed per metre of gap error [1/s]
+    double follow_reaction_time{0.5};       ///< RSS response time [s]
+    double follow_ego_brake_decel{3.0};     ///< Ego braking assumed by RSS [m/s^2]
+    double follow_leader_brake_decel{8.0};  ///< Leader braking assumed by RSS [m/s^2]
+    double yellow_stop_decel{3.0};  ///< Stop on yellow only if this decel suffices [m/s^2]
+    double avoidance_junction_clearance{30.0};  ///< No new avoidance this close to a light [m]
     double route_lateral_threshold{3.5};
     double static_speed_threshold{0.5};
     double ego_filter_radius{2.5};
-    double junction_detection_distance{15.0};
-    double traffic_light_stop_distance{12.0};
+    double traffic_light_detection_distance{45.0};  ///< Look this far along the route [m]
+    double stop_line_margin{1.0};  ///< Gap between front bumper and stop line [m]
     bool enable_avoidance{true};
     double minimum_avoidance_distance{5.0};
+    double avoidance_trigger_distance{25.0};  ///< Request a pass only this close [m]
     double road_boundary_margin{0.5};
     double goal_reached_threshold{2.0};
   };
@@ -124,7 +109,7 @@ public:
     int exit_hysteresis_ticks{5};
   };
 
-  /// BT ticks in AVOID_STATIC_OBSTACLE with no forward progress before giving up.
+  /// BT ticks of avoidance with no forward progress before giving up.
   static constexpr int kAvoidStallLimit{30};
 
   Params params;
@@ -176,10 +161,13 @@ public:
   void updateLeadingVehicle();
 
   /**
-   * @brief Select the relevant traffic light and its worst-case state.
+   * @brief Select the light whose stop line is next on the route.
    *
-   * Filters by: ahead of ego, within junction_detection_distance, heading
-   * cone alignment, and lateral proximity to route.
+   * A light counts when its stop line lies on the route (within lane tolerance),
+   * ahead of the ego's front bumper and within traffic_light_detection_distance.
+   * Distances are measured along the route, so the light stays selected while the
+   * ego waits at the line, and lights for other approaches never match.
+   * Sets distance_to_traffic_light to the route distance from the ego center to the line.
    */
   void updateRelevantTrafficLight();
 
@@ -226,7 +214,7 @@ public:
   : ctx_(ctx) {}
 
   // Read-only
-  const BehaviorContext & ctx() const { return ctx_; }
+  const BehaviorContext & ctx() const {return ctx_;}
 
   // Avoidance latch mutators
   void setAvoidanceLatched(bool value);
@@ -259,8 +247,11 @@ public:
   // Read surface
   const BehaviorContext::Params & params() const;
   const std::optional<TrackedObject> & leadingVehicle() const;
+  bool stableLeadingVehicle() const;
   double distanceToTrafficLight() const;
   uint8_t relevantTrafficLightState() const;
+  bool stableTrafficLightStop() const;
+  double egoSpeed() const;
 
 private:
   BehaviorContext & ctx_;

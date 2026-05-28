@@ -6,20 +6,34 @@ behavior_planner_node:
     # Topics
     global_route_topic:              "/mission_planner/route"
     odometry_topic:                  "/carla/ego_vehicle/odometry"
-    objects_topic:                   "/fake/objects"
+    # Real CARLA actors around the ego. The fake-obstacle scripts in tests/ publish on
+    # /fake/objects instead; point this there to use them.
+    objects_topic:                   "/carla/ego_vehicle/objects"
     traffic_light_status_topic:      "/carla/traffic_lights/status"
     traffic_light_info_topic:        "/carla/traffic_lights/info"
     behavior_command_topic:          "/behavior_planner/behavior_command"
     behavior_tree_file:              "behavior_trees/main_tree.xml"
 
-    # Speed limits (m/s)
-    normal_speed:     8.0       # lane following (target speed when no obstacle)
-    following_speed:  4.0       # cap when following a moving vehicle
-    avoidance_speed:  3.0       # speed during avoidance maneuver
+    # Speed limits (m/s). Limits from all active behaviors combine by taking the minimum.
+    normal_speed:     8.0       # nominal limit when nothing else applies
+    avoidance_speed:  3.0       # limit during an avoidance maneuver
 
     # Leading vehicle detection
-    leading_vehicle_detection_distance: 20.0  # [m] max range to look ahead
-    safe_following_distance:            10.0  # [m] desired gap to maintain
+    # Center to center. Must cover the 15 m following gap at 8 m/s plus both half lengths,
+    # or the leader drops in and out of range and the speed oscillates.
+    leading_vehicle_detection_distance: 40.0  # [m] max range to look ahead
+
+    # Following (constant time gap): stop standstill_gap behind a stopped leader. A moving
+    # leader is followed by speed, leader_speed + follow_gap_gain * (gap - desired), with
+    # desired = standstill_gap + time_gap * speed; a stop is added only below the RSS safe
+    # gap (reaction time, ego braking, leader braking as below).
+    ego_length:                          2.3  # [m] ego bumper to bumper, turns center distances into gaps
+    standstill_gap:                      3.0  # [m] bumper-to-bumper gap at standstill
+    time_gap:                            1.5  # [s] desired headway
+    follow_gap_gain:                     0.3  # [1/s] speed per metre of gap error
+    follow_reaction_time:                0.5  # [s] RSS response time
+    follow_ego_brake_decel:              3.0  # [m/s^2] ego braking RSS assumes
+    follow_leader_brake_decel:           8.0  # [m/s^2] hardest leader braking RSS assumes
     route_lateral_threshold:             3.5  # [m] max lateral dist from route
     static_speed_threshold:              0.5  # [m/s] below this = stationary
 
@@ -27,12 +41,15 @@ behavior_planner_node:
     ego_filter_radius:                   2.5  # [m]
 
     # Junction / traffic light
-    junction_detection_distance:  12.0   # [m] proximity to TL → "at junction"
-    traffic_light_stop_distance:  10.0   # [m] desired stop distance from line
+    traffic_light_detection_distance: 45.0  # [m] along the route, to the light's stop line
+    stop_line_margin:              1.0   # [m] front bumper stops this far before the line
+    yellow_stop_decel:             3.0   # [m/s^2] stop on yellow only if this is enough
 
     # Avoidance
     enable_avoidance:             true
+    avoidance_junction_clearance: 30.0   # [m] no new avoidance this close to a traffic light
     minimum_avoidance_distance:   3.0    # [m] obstacle must be > this ahead
+    avoidance_trigger_distance:   25.0   # [m] request a pass only inside the local planner's 30 m obstacle horizon
     road_boundary_margin:         0.5    # [m] clearance from road edge
 
     # Goal detection
@@ -40,7 +57,8 @@ behavior_planner_node:
 
     # hysteresis
     leading_vehicle_confirm_ticks:   1  # ticks to confirm leading vehicle presence
-    static_obstacle_confirm_ticks:   2  # ticks to confirm static obstacle presence
+    # 3 s: a car that has only just braked is traffic, not a parked obstacle to overtake.
+    static_obstacle_confirm_ticks:  30  # ticks a leader must stay stopped before a pass is considered
     traffic_light_confirm_ticks:     2  # ticks to confirm traffic light state
     exit_hysteresis_ticks:           3  # ticks to exit hysteresis
     

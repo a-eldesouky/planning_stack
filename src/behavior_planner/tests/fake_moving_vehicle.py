@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-fake_moving_obstacle.py
-=======================
+fake_moving_vehicle.py
+======================
 Publishes a fake MOVING vehicle ahead of the ego on /fake/objects.
-Used to test the FOLLOW_LEADING_VEHICLE behavior.
+Used to test lead-vehicle (time-gap) following.
 
 The fake vehicle:
   - Spawns DISTANCE_M ahead of the ego along its heading
@@ -11,14 +11,15 @@ The fake vehicle:
   - Publishes a RViz marker (green box) so you can see it
 
 Expected behavior:
-  - behavior_planner → FOLLOW_LEADING_VEHICLE
-  - local_planner    → follows at safe distance behind the fake vehicle
-  - controller       → matches leader speed
+  - behavior_planner -> lead-vehicle stop + speed cap at the leader's speed
+  - local_planner    -> follows with a standstill gap + time gap behind the fake vehicle
+  - controller       -> matches leader speed
 
 Press Ctrl+C to remove the vehicle cleanly.
 
-Usage:
-  python3 fake_moving_obstacle.py
+Usage: the planners read real CARLA actors by default. Start them with
+objects_topic set to /fake/objects (input.objects_topic for the local planner), then run
+  python3 fake_moving_vehicle.py
 """
 
 import math
