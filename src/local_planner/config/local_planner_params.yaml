@@ -16,7 +16,7 @@ local_planner_node:
     input:
       route_topic: "/mission_planner/route"
       odometry_topic: "/carla/ego_vehicle/odometry"
-      objects_topic: "/fake/objects"
+      objects_topic: "/carla/ego_vehicle/objects"   # /fake/objects for the fake-obstacle scripts
       behavior_command_topic: "/behavior_planner/behavior_command"
 
     # Output topics
@@ -43,7 +43,9 @@ local_planner_node:
     # Obstacle filtering and corridor constraints
     obstacle_detection:
       lookahead: 30.0
-      inflation: 0.8
+      # Clearance kept around obstacle circles. 0.8 m left 0.25 m between bodies in CARLA,
+      # after Pure Pursuit cut ~0.4 m off the S-shaped pass.
+      inflation: 1.2
       corridor_width_multiplier: 1.5
       ego_filter_multiplier: 0.5
       road_boundary_margin: 0.1
@@ -58,14 +60,21 @@ local_planner_node:
       steering_samples: 11
       step_size: 0.8
       max_iterations: 15000
-      obstacle_inflation: 0.8
-      obstacle_lookahead: 30.0
       heuristic_weight: 1.2
       goal_position_tolerance: 1.5
       goal_heading_tolerance: 0.35
 
     # Behavior constraints
     behavior:
-      stop_creep_speed: 0.5
-      stop_creep_distance: 2.0
-      stop_commit_distance: 4.0
+      # Speed cap over the last stop_creep_distance before a stop. In CARLA a 0.5 m/s cap over
+      # 2 m left the car crawling (or stuck on rolling resistance) short of the stop.
+      stop_creep_speed: 1.0
+      stop_creep_distance: 1.0
+      stop_commit_distance: 4.0   # latch a traffic-light stop once this close to it
+
+    # Safety net on the final trajectory in every mode: stop before any obstacle on it.
+    # Uses obstacle circles with the planning inflation removed plus this margin, so cars
+    # parked at the curb do not trigger it.
+    collision_guard:
+      enabled: true
+      margin: 0.3                 # [m]

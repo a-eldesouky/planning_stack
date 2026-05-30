@@ -1,3 +1,6 @@
+// Copyright 2026 Abdelrahman Eldesouky
+// SPDX-License-Identifier: MIT
+
 #include "local_planner/obstacle_processor.hpp"
 
 #include <algorithm>
@@ -95,8 +98,8 @@ bool ObstacleProcessor::obstacleAhead(const Pose & ego_pose, bool avoidance_acti
   const double c_half = avoidance_active ? std::max(
                                              vehicle_.width * params_.corridor_width_multiplier *
                                                params_.avoidance_corridor_multiplier,
-                                             params_.min_avoidance_corridor_half_width)
-                                         : vehicle_.width * params_.corridor_width_multiplier;
+                                             params_.min_avoidance_corridor_half_width) :
+    vehicle_.width * params_.corridor_width_multiplier;
 
   for (const auto & obs : obstacles_) {
     const double dx = obs.x - ego_pose.x;

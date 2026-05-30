@@ -1,3 +1,6 @@
+// Copyright 2026 Abdelrahman Eldesouky
+// SPDX-License-Identifier: MIT
+
 #ifndef LOCAL_PLANNER__PLANNING_TYPES_HPP_
 #define LOCAL_PLANNER__PLANNING_TYPES_HPP_
 
@@ -25,7 +28,8 @@ struct TrajectoryPoint
 {
   Pose pose;
   double curvature{0.0};         ///< Path curvature κ = 1/R [1/m]
-  double max_velocity_mps{1e6};  ///< Per-point speed constraint [m/s]: upper bound for the velocity profiler
+  /// Per-point speed constraint [m/s]: upper bound for the velocity profiler
+  double max_velocity_mps{1e6};
   bool is_stop_point{false};     ///< True if ego must reach zero at this point
   std::string stop_reason{};     ///< Human-readable stop label for controller logging
 };
@@ -37,7 +41,7 @@ struct Obstacle
 {
   double x{0.0};       ///< Obstacle center x in map frame [m]
   double y{0.0};       ///< Obstacle center y in map frame [m]
-  double radius{0.0};  ///< Inflated radius = half_diagonal + obstacle_inflation [m]
+  double radius{0.0};  ///< Half the obstacle width plus obstacle_detection.inflation [m]
 };
 
 /**
@@ -84,8 +88,6 @@ struct HybridAStarParams
   int steering_samples{7};
   double step_size{1.0};
   int max_iterations{15000};
-  double obstacle_inflation{0.8};
-  double obstacle_lookahead{30.0};
   double heuristic_weight{1.5};
   double goal_position_tolerance{1.5};
   double goal_heading_tolerance{0.35};

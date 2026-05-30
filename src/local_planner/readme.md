@@ -65,11 +65,11 @@ ObstacleProcessor → filtered obstacle circles
         ↓
 Route Progress Tracking + Behavior Constraint Mapping
         ↓
-Route Interpolation or Hybrid A* (via AvoidanceLatch)
+Route Interpolation + Cubic Spline Smoothing, or Hybrid A* (via AvoidanceLatch)
         ↓
-Stop Latch enforcement (via StopLatch)
+Nearest stop applied (clip + creep zone), traffic-light stop latch (via StopLatch)
         ↓
-Optional Cubic Spline Smoothing
+Collision guard on the final path
         ↓
 planning_msgs/Trajectory + nav_msgs/Path Debug Output
 ```
@@ -86,7 +86,23 @@ Manages the committed Hybrid A* path state machine. Once a valid avoidance path 
 
 ### StopLatch
 
-Manages the committed stop-point state machine. When a stopping behavior brings the ego within `stop_commit_distance` of a stop point, the location is latched to prevent one-cycle behavior dropouts from re-accelerating the vehicle.
+Manages the committed stop-point state machine for traffic lights. When a traffic-light stop brings the ego within `stop_commit_distance`, the location is latched so a one-cycle dropout of the light state cannot re-accelerate the vehicle. Lead-vehicle stops are not latched, because they move with the leader. While the latch holds, any nearer stop (a car in front) is still applied on top of it. The latched trajectory has a point every 0.5 m to the stop (with only a few points the speed profile ramped linearly to zero and the car crawled), and the latch releases after the light has been clear for 10 ticks (1 s).
+
+## Behavior command handling
+
+The behavior planner sends a lateral `maneuver`, a `speed_limit` and a list of `stops` (see `planning_msgs/BehaviorCommand`). The local planner:
+
+- builds the path from the maneuver: route following for lane follow, Hybrid A* for avoidance
+- caps every point at `speed_limit`
+- ends the path at the nearest stop (`clipAtDistance`), on whichever path is active, and caps speed at `stop_creep_speed` over the last `stop_creep_distance`
+- treats the end of the route as a stop once it is inside the planning horizon, so the car slows down for the goal (without it, it arrived at 7 m/s, braked at about 11 m/s² and stopped 6 m past the goal in CARLA)
+- runs a collision guard on the final path in every mode (`clipBeforeCollision`)
+
+The helpers live in `include/local_planner/trajectory_constraints.hpp` and are unit-tested.
+
+## Collision guard
+
+The last step before publishing checks the final path against the current obstacles and stops before the first point whose footprint hits one, whatever the behavior planner decided. It uses the obstacle circles with the planning inflation removed plus `collision_guard.margin` (0.3 m). The full inflation is right for choosing an avoidance path but would stop the vehicle next to cars parked near the lane edge.
 
 ## Hybrid A* Planner
 
@@ -114,7 +130,7 @@ Hybrid A* checks the vehicle footprint using multiple samples along the vehicle 
 
 ## Route corridor constraint
 
-The local planner builds a route corridor from the global route waypoints using `road_half_width` metadata from the mission planner. This lets the planner cross into the opposing lane during avoidance while staying within the road boundary.
+For avoidance the corridor is the ego lane plus the lane to its left: the route runs on the ego lane center, so the band from the right edge of the ego lane to the left edge of the next lane is centered one `lane_half_width` to the left, with a half-width of two lane half-widths minus `road_boundary_margin`. The pass can use the oncoming lane but never the verge on the right. (An earlier corridor was centered on the ego lane with a 5.2 m half-width, and in CARLA Hybrid A* planned a pass onto the right verge into the vegetation.)
 
 ## Cubic spline smoothing
 
@@ -128,8 +144,8 @@ The planner can smooth generated paths using a natural cubic spline. The smoothe
 | -------------------------------------- | --------------------------------------- | ----------------------------- |
 | `/mission_planner/route`             | `planning_msgs/msg/Route`             | Global route from the mission planner      |
 | `/carla/ego_vehicle/odometry`        | `nav_msgs/msg/Odometry`               | Current ego vehicle pose      |
-| `/carla/objects`                     | `derived_object_msgs/msg/ObjectArray` | Detected objects from CARLA   |
-| `/behavior_planner/behavior_command` | `planning_msgs/msg/BehaviorCommand`   | Behavior decision from the behavior planner |
+| `/carla/ego_vehicle/objects`         | `derived_object_msgs/msg/ObjectArray` | Detected objects from CARLA   |
+| `/behavior_planner/behavior_command` | `planning_msgs/msg/BehaviorCommand`   | Maneuver, speed limit and stops |
 
 ### Published Topics
 
@@ -166,7 +182,7 @@ vehicle:
 input:
   route_topic: "/mission_planner/route"
   odometry_topic: "/carla/ego_vehicle/odometry"
-  objects_topic: "/carla/objects"
+  objects_topic: "/carla/ego_vehicle/objects"
   behavior_command_topic: "/behavior_planner/behavior_command"
 ```
 
@@ -200,12 +216,14 @@ path_trim:
   goal_reached_threshold: 1.5
 ```
 
+Outside an avoidance maneuver, `max_cross_track_error` is a hard limit: once the ego is farther than this from the nearest route waypoint, the node stops building a trajectory from the route and publishes a fallback stop instead (`cross_track_error_exceeded`). Avoidance is exempt, since it intentionally runs the ego this far from the global route by design; the check only applies once lane-following resumes.
+
 ### Obstacle Detection
 
 ```yaml
 obstacle_detection:
   lookahead: 30.0
-  inflation: 0.8
+  inflation: 1.2               # clearance around obstacle circles; 0.8 left 0.25 m in CARLA
   corridor_width_multiplier: 1.5
   ego_filter_multiplier: 0.5
   road_boundary_margin: 0.1
@@ -223,8 +241,6 @@ hybrid_astar:
   steering_samples: 11
   step_size: 0.8
   max_iterations: 15000
-  obstacle_inflation: 0.8
-  obstacle_lookahead: 30.0
   heuristic_weight: 1.2
   goal_position_tolerance: 1.5
   goal_heading_tolerance: 0.35
@@ -234,9 +250,13 @@ hybrid_astar:
 
 ```yaml
 behavior:
-  stop_creep_speed: 0.5
-  stop_creep_distance: 2.0
-  stop_commit_distance: 4.0
+  stop_creep_speed: 1.0       # speed cap over the last stop_creep_distance before a stop
+  stop_creep_distance: 1.0
+  stop_commit_distance: 4.0   # latch a traffic-light stop once this close to it
+
+collision_guard:
+  enabled: true
+  margin: 0.3                 # [m]
 ```
 
 ## Package Structure
@@ -255,17 +275,25 @@ local_planner/
 │   ├── local_planner_node.hpp
 │   ├── obstacle_processor.hpp
 │   ├── planning_types.hpp
-│   └── stop_latch.hpp
+│   ├── stop_latch.hpp
+│   └── trajectory_constraints.hpp
 ├── launch/
 │   └── local_planner.launch.py
-└── src/
-    ├── avoidance_latch.cpp
-    ├── cubic_spline.cpp
-    ├── hybrid_astar.cpp
-    ├── local_planner_node.cpp
-    ├── obstacle_processor.cpp
-    └── stop_latch.cpp
+├── src/
+│   ├── avoidance_latch.cpp
+│   ├── cubic_spline.cpp
+│   ├── hybrid_astar.cpp
+│   ├── local_planner_node.cpp
+│   ├── local_planner_node_main.cpp
+│   ├── obstacle_processor.cpp
+│   ├── stop_latch.cpp
+│   └── trajectory_constraints.cpp
+└── tests/
+    ├── test_local_planner.cpp         (HybridAStar, CubicSpline, TrajectoryConstraints)
+    └── test_local_planner_node.cpp    (LocalPlannerNode end-to-end via real ROS pub/sub)
 ```
+
+`local_planner_node.cpp` and `local_planner_node_main.cpp` are split so the node class builds into `local_planner_node_lib`, a static library tests can link against without pulling in a second `main()`.
 
 ## Dependencies
 
@@ -329,10 +357,9 @@ Set the fixed frame to `map`. Useful topics to visualize:
 
 ## Expected Behavior
 
-| Behavior command         | Local planner output                                      |
-| ------------------------ | --------------------------------------------------------- |
-| `FOLLOW_LANE`          | Route-following trajectory at normal speed                |
-| `FOLLOW_LEADING_VEHICLE` | Route-following trajectory at reduced speed             |
-| `AVOID_STATIC_OBSTACLE`| Hybrid A* trajectory around the obstacle                  |
-| `WAIT_BEHIND_OBSTACLE` | Stop trajectory at ego pose                               |
-| `STOP_AT_TRAFFIC_LIGHT`| Route-following trajectory with stop point and creep zone |
+| Behavior command                     | Local planner output                                        |
+| ------------------------------------ | ----------------------------------------------------------- |
+| Lane follow, no stops                | Route-following trajectory capped at `speed_limit`, ending at the goal once it is in range |
+| Lane follow with stops               | Route-following trajectory ending at the nearest stop       |
+| Avoid                                | Hybrid A* trajectory around the obstacle, clipped at a stop if any |
+| Any, with an obstacle on the path    | Trajectory ends before the obstacle (collision guard)       |

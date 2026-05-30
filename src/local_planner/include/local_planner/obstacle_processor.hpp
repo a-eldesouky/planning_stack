@@ -1,11 +1,14 @@
+// Copyright 2026 Abdelrahman Eldesouky
+// SPDX-License-Identifier: MIT
+
 #ifndef LOCAL_PLANNER__OBSTACLE_PROCESSOR_HPP_
 #define LOCAL_PLANNER__OBSTACLE_PROCESSOR_HPP_
+
+#include <vector>
 
 #include <derived_object_msgs/msg/object_array.hpp>
 #include <geometry_msgs/msg/quaternion.hpp>
 #include <rclcpp/rclcpp.hpp>
-#include <vector>
-
 #include "local_planner/planning_types.hpp"
 
 namespace local_planner
@@ -67,7 +70,7 @@ public:
   /**
    * @brief Return the current filtered and inflated obstacle list.
    */
-  const std::vector<Obstacle> & obstacles() const { return obstacles_; }
+  const std::vector<Obstacle> & obstacles() const {return obstacles_;}
 
   /**
    * @brief Check whether any obstacle circle is ahead of the ego in its lane.
@@ -76,7 +79,7 @@ public:
    * is not dropped prematurely while the ego is beside a large obstacle.
    *
    * @param ego_pose Current ego pose.
-   * @param avoidance_active True when AVOID_STATIC_OBSTACLE is the current behavior.
+   * @param avoidance_active True while the avoidance maneuver is active (wider corridor).
    * @return True if at least one obstacle is in the forward corridor.
    */
   bool obstacleAhead(const Pose & ego_pose, bool avoidance_active) const;

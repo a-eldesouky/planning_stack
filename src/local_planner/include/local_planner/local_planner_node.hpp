@@ -1,21 +1,25 @@
+// Copyright 2026 Abdelrahman Eldesouky
+// SPDX-License-Identifier: MIT
+
 #ifndef LOCAL_PLANNER__LOCAL_PLANNER_NODE_HPP_
 #define LOCAL_PLANNER__LOCAL_PLANNER_NODE_HPP_
 
 #include <cstddef>
-#include <derived_object_msgs/msg/object_array.hpp>
-#include <geometry_msgs/msg/pose_stamped.hpp>
 #include <memory>
-#include <nav_msgs/msg/odometry.hpp>
-#include <nav_msgs/msg/path.hpp>
 #include <optional>
-#include <planning_msgs/msg/behavior_command.hpp>
-#include <planning_msgs/msg/route.hpp>
-#include <planning_msgs/msg/trajectory.hpp>
-#include <planning_msgs/msg/trajectory_point.hpp>
-#include <rclcpp/rclcpp.hpp>
 #include <string>
 #include <vector>
 
+#include <derived_object_msgs/msg/object_array.hpp>
+#include <geometry_msgs/msg/pose_stamped.hpp>
+#include <nav_msgs/msg/odometry.hpp>
+#include <nav_msgs/msg/path.hpp>
+#include <planning_msgs/msg/behavior_command.hpp>
+#include <planning_msgs/msg/route.hpp>
+#include <planning_msgs/msg/stop_constraint.hpp>
+#include <planning_msgs/msg/trajectory.hpp>
+#include <planning_msgs/msg/trajectory_point.hpp>
+#include <rclcpp/rclcpp.hpp>
 #include "local_planner/avoidance_latch.hpp"
 #include "local_planner/hybrid_astar.hpp"
 #include "local_planner/obstacle_processor.hpp"
@@ -69,18 +73,25 @@ private:
    * @brief Top-level planning function called every timer tick.
    *
    * Checks committed stop, goal reached, avoidance, or normal lane following
-   * in that order, and writes the result into current_trajectory_.
+   * in that order, applies the nearest stop, and writes the result into current_trajectory_.
    */
   void computeTrajectory();
 
-  /**
-   * @brief Return true if the current behavior is a stopping behavior.
-   */
-  bool isStoppingBehavior() const;
+  /// The nearest stop in the current behavior command, if any.
+  std::optional<planning_msgs::msg::StopConstraint> nearestStop() const;
 
   /**
-   * @brief Return true if AVOID_STATIC_OBSTACLE is the current behavior.
+   * @brief Stop at the end of the route once it is inside the planning horizon.
+   *
+   * Without it the route end looks like open road until the ego is within
+   * goal_reached_threshold, and the car arrives at full speed.
    */
+  std::optional<planning_msgs::msg::StopConstraint> goalStop(std::size_t closest_idx) const;
+
+  /// True when the current behavior command contains a stop with this reason.
+  bool hasStop(const std::string & reason) const;
+
+  /// True when the behavior planner selected the avoidance maneuver.
   bool isAvoidanceRequested() const;
 
   /**
@@ -98,12 +109,9 @@ private:
   // Route-following path building
 
   std::vector<TrajectoryPoint> buildInterpolatedPath(std::size_t closest_idx) const;
-  double getPlanningHorizon(bool is_stopping) const;
   std::vector<TrajectoryPoint> buildRouteFollowingPath(
     std::size_t closest_idx, double planning_horizon) const;
-  void applyStopConstraint(std::vector<TrajectoryPoint> & path, bool is_traffic_light_stop) const;
-  std::vector<TrajectoryPoint> smoothRouteFollowingPath(
-    std::vector<TrajectoryPoint> path, bool is_stopping, bool is_traffic_light_stop) const;
+  std::vector<TrajectoryPoint> smoothRouteFollowingPath(std::vector<TrajectoryPoint> path) const;
 
   // Utility
 
@@ -163,6 +171,9 @@ private:
   double stop_creep_speed_{0.5};
   double stop_creep_distance_{5.0};
   double stop_commit_distance_{4.0};
+
+  bool collision_guard_enabled_{true};
+  double collision_guard_margin_{0.3};  ///< Added to de-inflated obstacle radii [m]
 
   // Obstacle / corridor params (forwarded to ObstacleProcessor).
   double obstacle_lookahead_{30.0};

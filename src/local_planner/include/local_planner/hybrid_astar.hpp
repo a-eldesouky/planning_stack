@@ -1,3 +1,6 @@
+// Copyright 2026 Abdelrahman Eldesouky
+// SPDX-License-Identifier: MIT
+
 #ifndef LOCAL_PLANNER__HYBRID_ASTAR_HPP_
 #define LOCAL_PLANNER__HYBRID_ASTAR_HPP_
 
@@ -29,7 +32,7 @@ struct HybridNode
   int parent_index{-1};        ///< Index into closed_list for backtracking (-1 = start)
   double steering_angle{0.0};  ///< Steering applied to reach this node [rad]
 
-  bool operator>(const HybridNode & other) const { return f > other.f; }
+  bool operator>(const HybridNode & other) const {return f > other.f;}
 };
 
 /**

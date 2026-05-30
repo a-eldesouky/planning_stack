@@ -1,3 +1,6 @@
+// Copyright 2026 Abdelrahman Eldesouky
+// SPDX-License-Identifier: MIT
+
 #include "local_planner/avoidance_latch.hpp"
 
 #include <algorithm>
@@ -53,7 +56,7 @@ bool AvoidanceLatch::recordFailure(const rclcpp::Logger & logger)
     RCLCPP_WARN(
       logger,
       "[AvoidanceLatch] Avoidance permanently failing (%d failures): "
-      "releasing latch for WAIT_BEHIND_OBSTACLE",
+      "releasing latch, stopping behind the obstacle",
       kMaxFailures);
     reset();
     return true;

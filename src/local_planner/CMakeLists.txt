@@ -20,6 +20,7 @@ add_library(local_planner_lib STATIC
   src/obstacle_processor.cpp
   src/avoidance_latch.cpp
   src/stop_latch.cpp
+  src/trajectory_constraints.cpp
 )
 
 target_include_directories(local_planner_lib
@@ -34,20 +35,22 @@ ament_target_dependencies(local_planner_lib
   planning_msgs
 )
 
-add_executable(local_planner_node
+# LocalPlannerNode on its own, so tests can construct and drive it without pulling in main().
+add_library(local_planner_node_lib STATIC
   src/local_planner_node.cpp
 )
 
-target_include_directories(local_planner_node
-  PRIVATE
+target_include_directories(local_planner_node_lib
+  PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:include>
 )
 
-target_link_libraries(local_planner_node
+target_link_libraries(local_planner_node_lib
   local_planner_lib
 )
 
-ament_target_dependencies(local_planner_node
+ament_target_dependencies(local_planner_node_lib
   rclcpp
   nav_msgs
   geometry_msgs
@@ -57,8 +60,31 @@ ament_target_dependencies(local_planner_node
   planning_msgs
 )
 
+add_executable(local_planner_node
+  src/local_planner_node_main.cpp
+)
+
+target_link_libraries(local_planner_node
+  local_planner_node_lib
+)
+
+ament_target_dependencies(local_planner_node
+  rclcpp
+)
+
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_local_planner tests/test_local_planner.cpp)
+  target_link_libraries(test_local_planner local_planner_lib)
+
+  ament_add_gtest(test_local_planner_node tests/test_local_planner_node.cpp)
+  target_link_libraries(test_local_planner_node local_planner_node_lib)
+  ament_target_dependencies(test_local_planner_node rclcpp nav_msgs geometry_msgs planning_msgs)
+endif()
+
 install(TARGETS
   local_planner_lib
+  local_planner_node_lib
   local_planner_node
   ARCHIVE DESTINATION lib
   LIBRARY DESTINATION lib

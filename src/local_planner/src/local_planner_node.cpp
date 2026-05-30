@@ -1,3 +1,6 @@
+// Copyright 2026 Abdelrahman Eldesouky
+// SPDX-License-Identifier: MIT
+
 #include "local_planner/local_planner_node.hpp"
 
 #include <tf2/LinearMath/Quaternion.h>
@@ -6,15 +9,24 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <limits>
-#include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
+#include <string>
 
+#include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
 #include "local_planner/cubic_spline.hpp"
+#include "local_planner/trajectory_constraints.hpp"
 #include "planning_msgs/msg/behavior_command.hpp"
 #include "planning_msgs/msg/route.hpp"
 
 namespace local_planner
 {
+
+namespace
+{
+/// Stop reason for the end of the route (local to the planner, not a behavior stop).
+constexpr const char * kGoalStopReason = "goal";
+}  // namespace
 
 LocalPlannerNode::LocalPlannerNode(const rclcpp::NodeOptions & options)
 : Node("local_planner_node", options)
@@ -53,10 +65,12 @@ void LocalPlannerNode::declareParameters()
   declare_parameter("behavior.stop_creep_speed", 0.5);
   declare_parameter("behavior.stop_creep_distance", 2.0);
   declare_parameter("behavior.stop_commit_distance", 4.0);
+  declare_parameter("collision_guard.enabled", true);
+  declare_parameter("collision_guard.margin", 0.3);
 
   declare_parameter("input.route_topic", "/mission_planner/route");
   declare_parameter("input.odometry_topic", "/carla/ego_vehicle/odometry");
-  declare_parameter("input.objects_topic", "/fake/objects");
+  declare_parameter("input.objects_topic", "/carla/ego_vehicle/objects");
 
   declare_parameter("output.trajectory_topic", "/local_planner/trajectory");
   declare_parameter("output.debug_trajectory_topic", "/local_planner/debug/trajectory");
@@ -74,7 +88,7 @@ void LocalPlannerNode::declareParameters()
   declare_parameter("path_trim.goal_reached_threshold", 1.5);
 
   declare_parameter("obstacle_detection.lookahead", 30.0);
-  declare_parameter("obstacle_detection.inflation", 0.8);
+  declare_parameter("obstacle_detection.inflation", 1.2);
   declare_parameter("obstacle_detection.corridor_width_multiplier", 1.5);
   declare_parameter("obstacle_detection.ego_filter_multiplier", 0.5);
   declare_parameter("obstacle_detection.road_boundary_margin", 0.5);
@@ -87,8 +101,6 @@ void LocalPlannerNode::declareParameters()
   declare_parameter("hybrid_astar.steering_samples", 11);
   declare_parameter("hybrid_astar.step_size", 0.8);
   declare_parameter("hybrid_astar.max_iterations", 15000);
-  declare_parameter("hybrid_astar.obstacle_inflation", 0.8);
-  declare_parameter("hybrid_astar.obstacle_lookahead", 20.0);
   declare_parameter("hybrid_astar.heuristic_weight", 1.2);
   declare_parameter("hybrid_astar.goal_position_tolerance", 1.5);
   declare_parameter("hybrid_astar.goal_heading_tolerance", 0.35);
@@ -110,8 +122,6 @@ void LocalPlannerNode::loadParams()
   hybrid_params_.steering_samples = get_parameter("hybrid_astar.steering_samples").as_int();
   hybrid_params_.step_size = get_parameter("hybrid_astar.step_size").as_double();
   hybrid_params_.max_iterations = get_parameter("hybrid_astar.max_iterations").as_int();
-  hybrid_params_.obstacle_inflation = get_parameter("hybrid_astar.obstacle_inflation").as_double();
-  hybrid_params_.obstacle_lookahead = get_parameter("hybrid_astar.obstacle_lookahead").as_double();
   hybrid_params_.heuristic_weight = get_parameter("hybrid_astar.heuristic_weight").as_double();
   hybrid_params_.goal_position_tolerance =
     get_parameter("hybrid_astar.goal_position_tolerance").as_double();
@@ -147,6 +157,8 @@ void LocalPlannerNode::loadParams()
   stop_creep_speed_ = get_parameter("behavior.stop_creep_speed").as_double();
   stop_creep_distance_ = get_parameter("behavior.stop_creep_distance").as_double();
   stop_commit_distance_ = get_parameter("behavior.stop_commit_distance").as_double();
+  collision_guard_enabled_ = get_parameter("collision_guard.enabled").as_bool();
+  collision_guard_margin_ = get_parameter("collision_guard.margin").as_double();
 
   current_speed_limit_ = kFallbackSpeed;
   frame_id_ = get_parameter("output.frame_id").as_string();
@@ -191,7 +203,7 @@ void LocalPlannerNode::createInterfaces()
       get_logger(), "Invalid output.publish_rate %.2f. Falling back to 10.0 Hz.", rate_hz);
   }
 
-  const auto period = std::chrono::milliseconds(static_cast<long>(1000.0 / safe_rate_hz));
+  const auto period = std::chrono::milliseconds(static_cast<int64_t>(1000.0 / safe_rate_hz));
   publish_timer_ = create_wall_timer(period, std::bind(&LocalPlannerNode::onPublishTimer, this));
 }
 
@@ -238,22 +250,12 @@ void LocalPlannerNode::onObjects(const derived_object_msgs::msg::ObjectArray::Co
 void LocalPlannerNode::onBehaviorCommand(
   const planning_msgs::msg::BehaviorCommand::ConstSharedPtr & msg)
 {
-  using BC = planning_msgs::msg::BehaviorCommand;
-
   current_behavior_ = *msg;
   behavior_received_ = true;
 
-  switch (msg->behavior) {
-    case BC::STOP_AT_TRAFFIC_LIGHT:
-    case BC::WAIT_BEHIND_OBSTACLE:
-      current_speed_limit_ =
-        (msg->target_speed > 0.0f) ? static_cast<double>(msg->target_speed) : stop_creep_speed_;
-      break;
-    default:
-      current_speed_limit_ =
-        (msg->target_speed > 0.0f) ? static_cast<double>(msg->target_speed) : kFallbackSpeed;
-      break;
-  }
+  // speed_limit is already the minimum over every active behavior; 0 is a valid limit.
+  current_speed_limit_ = (std::isfinite(msg->speed_limit) && msg->speed_limit >= 0.0f) ?
+    static_cast<double>(msg->speed_limit) : kFallbackSpeed;
 }
 
 void LocalPlannerNode::onPublishTimer()
@@ -265,6 +267,18 @@ void LocalPlannerNode::onPublishTimer()
   // Do not publish empty trajectories
   if (current_trajectory_.empty()) {
     return;
+  }
+
+  // Safety net in every mode: never publish a path that runs into a known obstacle.
+  if (collision_guard_enabled_) {
+    const auto guard_obstacles = deflateObstacles(
+      obstacle_processor_->obstacles(), obstacle_inflation_, collision_guard_margin_);
+    if (clipBeforeCollision(current_trajectory_, *planner_, guard_obstacles, "collision_guard")) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 1000,
+        "[CollisionGuard] obstacle on the planned path: stopping %.1f m ahead",
+        pathLength(current_trajectory_));
+    }
   }
 
   const rclcpp::Time stamp = get_clock()->now();
@@ -279,7 +293,8 @@ void LocalPlannerNode::computeTrajectory()
   }
 
   const Pose ego = getCurrentEgoPose();
-  const bool currently_stopping = isStoppingBehavior();
+  const auto stop = nearestStop();
+  const bool traffic_light_stop = hasStop(planning_msgs::msg::StopConstraint::REASON_TRAFFIC_LIGHT);
 
   if (stop_latch_->isCommitted()) {
     double ego_speed = 0.0;
@@ -289,8 +304,12 @@ void LocalPlannerNode::computeTrajectory()
     }
 
     if (stop_latch_->update(
-          ego, currently_stopping, ego_speed, current_trajectory_, *get_clock(), get_logger()))
+          ego, traffic_light_stop, ego_speed, current_trajectory_, *get_clock(), get_logger()))
     {
+      // The latch holds the line, but anything nearer (a car in front) still wins.
+      if (stop) {
+        clipAtDistance(current_trajectory_, stop->distance, stop->reason);
+      }
       return;
     }
   }
@@ -312,11 +331,14 @@ void LocalPlannerNode::computeTrajectory()
   }
 
   if (isAvoidanceRequested()) {
-    if (computeAvoidanceTrajectory(ego, closest_idx)) {
+    if (!computeAvoidanceTrajectory(ego, closest_idx)) {
+      publishFallbackStopTrajectory(ego, "hybrid_astar_failed");
       return;
     }
-
-    publishFallbackStopTrajectory(ego, "hybrid_astar_failed");
+    // A red light still applies on the avoidance path.
+    if (stop) {
+      clipAtDistance(current_trajectory_, stop->distance, stop->reason);
+    }
     return;
   }
 
@@ -326,29 +348,53 @@ void LocalPlannerNode::computeTrajectory()
     RCLCPP_INFO(get_logger(), "[Avoidance] Behavior cleared: releasing avoidance path latch");
   }
 
-  if (current_behavior_.behavior == planning_msgs::msg::BehaviorCommand::WAIT_BEHIND_OBSTACLE) {
-    publishFallbackStopTrajectory(ego, "wait_behind_obstacle");
+  // Outside avoidance the route should track within max_cross_track_error_: avoidance itself
+  // can briefly run this close to the threshold by design, but once it is no longer active this
+  // much error means the nearest-waypoint window has lost the plot (e.g. a route swap landed the
+  // ego far from its new path). Stop instead of interpolating a trajectory from a window that may
+  // no longer be meaningful.
+  if (cross_track > max_cross_track_error_) {
+    publishFallbackStopTrajectory(ego, "cross_track_error_exceeded");
     return;
   }
 
   current_trajectory_ = buildInterpolatedPath(closest_idx);
 
-  if (currently_stopping) {
-    stop_latch_->maybeCommit(ego, current_trajectory_, get_logger());
+  // Only traffic lights are latched: a lead-vehicle stop must follow the leader as it moves.
+  if (stop && stop->reason == planning_msgs::msg::StopConstraint::REASON_TRAFFIC_LIGHT) {
+    stop_latch_->maybeCommit(ego, current_trajectory_, get_logger(), "traffic_light_committed");
   }
 }
 
-bool LocalPlannerNode::isStoppingBehavior() const
+std::optional<planning_msgs::msg::StopConstraint> LocalPlannerNode::nearestStop() const
 {
-  using BC = planning_msgs::msg::BehaviorCommand;
-  return behavior_received_ && (current_behavior_.behavior == BC::STOP_AT_TRAFFIC_LIGHT ||
-                                current_behavior_.behavior == BC::WAIT_BEHIND_OBSTACLE);
+  if (!behavior_received_ || current_behavior_.stops.empty()) {
+    return std::nullopt;
+  }
+  std::optional<planning_msgs::msg::StopConstraint> best;
+  for (const auto & s : current_behavior_.stops) {
+    if (!std::isfinite(s.distance)) {
+      continue;
+    }
+    if (!best || s.distance < best->distance) {
+      best = s;
+    }
+  }
+  return best;
+}
+
+bool LocalPlannerNode::hasStop(const std::string & reason) const
+{
+  return behavior_received_ &&
+         std::any_of(
+    current_behavior_.stops.begin(), current_behavior_.stops.end(),
+    [&reason](const auto & s) {return s.reason == reason;});
 }
 
 bool LocalPlannerNode::isAvoidanceRequested() const
 {
   using BC = planning_msgs::msg::BehaviorCommand;
-  return behavior_received_ && current_behavior_.behavior == BC::AVOID_STATIC_OBSTACLE;
+  return behavior_received_ && current_behavior_.maneuver == BC::MANEUVER_AVOID_OBSTACLE;
 }
 
 bool LocalPlannerNode::handleGoalReached(const Pose & ego)
@@ -362,12 +408,18 @@ bool LocalPlannerNode::handleGoalReached(const Pose & ego)
 
   RCLCPP_INFO(get_logger(), "Goal reached (%.2f m): publishing stop trajectory", dist_to_goal);
 
+  // Stop at the goal itself, not where the ego is now. A stop at the ego pose (with a zero
+  // speed cap) turned the planned ramp into "stop right here": in CARLA the car hit the
+  // controller's stop zone at about 1 m/s and braked at full force.
+  const auto & goal_wp = waypoints.back();
+  const Pose goal{goal_wp.x, goal_wp.y, goal_wp.z, goal_wp.heading};
+
   TrajectoryPoint hold_pt;
   hold_pt.pose = ego;
-  hold_pt.max_velocity_mps = 0.0;
+  hold_pt.max_velocity_mps = static_cast<float>(current_speed_limit_);
   hold_pt.is_stop_point = false;
 
-  current_trajectory_ = {hold_pt, makeStopPoint(ego, "goal")};
+  current_trajectory_ = {hold_pt, makeStopPoint(goal, kGoalStopReason)};
   current_route_ = nullptr;
   return true;
 }
@@ -410,19 +462,24 @@ bool LocalPlannerNode::computeAvoidanceTrajectory(const Pose & ego, std::size_t 
   double accumulated = 0.0;
   std::size_t goal_idx = closest_idx;
   for (std::size_t i = closest_idx + 1; i < waypoints.size() && accumulated < lookahead_distance_;
-       ++i) {
+    ++i)
+  {
     const double dx = waypoints[i].x - waypoints[i - 1].x;
     const double dy = waypoints[i].y - waypoints[i - 1].y;
     accumulated += std::hypot(dx, dy);
     goal_idx = i;
   }
 
-  // Push goal forward past any obstacle circle.
+  // Push the goal at least two vehicle lengths past every obstacle circle, so the path
+  // straightens out before it turns back into the lane. With one length the 4.5 m Prius cut
+  // back at about 20 deg while its rear was still beside the parked car (0.08 m clearance in
+  // CARLA): a longer wheelbase off-tracks more on that S-curve.
+  const double goal_clearance = 2.0 * vehicle_params_.length;
   for (std::size_t i = goal_idx; i < waypoints.size(); ++i) {
     const auto & gwp = waypoints[i];
     bool goal_clear = true;
     for (const auto & obs : obstacles) {
-      if (std::hypot(gwp.x - obs.x, gwp.y - obs.y) < obs.radius + vehicle_params_.length) {
+      if (std::hypot(gwp.x - obs.x, gwp.y - obs.y) < obs.radius + goal_clearance) {
         goal_clear = false;
         break;
       }
@@ -469,40 +526,42 @@ bool LocalPlannerNode::computeAvoidanceTrajectory(const Pose & ego, std::size_t 
 
 std::vector<TrajectoryPoint> LocalPlannerNode::buildInterpolatedPath(std::size_t closest_idx) const
 {
-  using BC = planning_msgs::msg::BehaviorCommand;
-
-  const bool is_traffic_light_stop =
-    behavior_received_ && current_behavior_.behavior == BC::STOP_AT_TRAFFIC_LIGHT;
-  const bool is_obstacle_stop =
-    behavior_received_ && current_behavior_.behavior == BC::WAIT_BEHIND_OBSTACLE;
-  const bool is_stopping = is_traffic_light_stop || is_obstacle_stop;
-
-  const double horizon = getPlanningHorizon(is_stopping);
-  auto path = buildRouteFollowingPath(closest_idx, horizon);
-
+  auto path = smoothRouteFollowingPath(buildRouteFollowingPath(closest_idx, lookahead_distance_));
   if (path.empty()) {
     return path;
   }
 
-  if (is_stopping) {
-    applyStopConstraint(path, is_traffic_light_stop);
+  auto stop = nearestStop();
+  if (const auto goal = goalStop(closest_idx); goal && (!stop || goal->distance < stop->distance)) {
+    stop = goal;
   }
-
-  return smoothRouteFollowingPath(std::move(path), is_stopping, is_traffic_light_stop);
+  if (stop) {
+    // Smoothing can make the path a little shorter than the route; the goal is then its end.
+    const bool clipped = clipAtDistance(path, stop->distance, stop->reason) ||
+      (stop->reason == kGoalStopReason && clipAtDistance(path, pathLength(path), stop->reason));
+    if (clipped) {
+      applyCreepZone(path, stop_creep_distance_, stop_creep_speed_);
+    }
+  }
+  return path;
 }
 
-double LocalPlannerNode::getPlanningHorizon(bool is_stopping) const
+std::optional<planning_msgs::msg::StopConstraint> LocalPlannerNode::goalStop(
+  std::size_t closest_idx) const
 {
-  if (!is_stopping) {
-    return lookahead_distance_;
+  const auto & waypoints = current_route_->waypoints;
+  double remaining = 0.0;
+  for (std::size_t i = closest_idx + 1; i < waypoints.size(); ++i) {
+    remaining += std::hypot(
+      waypoints[i].x - waypoints[i - 1].x, waypoints[i].y - waypoints[i - 1].y);
+    if (remaining > lookahead_distance_) {
+      return std::nullopt;
+    }
   }
-
-  const double requested = static_cast<double>(current_behavior_.safe_distance);
-  if (std::isfinite(requested) && requested > 0.5) {
-    return std::min(lookahead_distance_, requested);
-  }
-
-  return std::min(lookahead_distance_, stop_creep_distance_);
+  planning_msgs::msg::StopConstraint stop;
+  stop.distance = static_cast<float>(remaining);
+  stop.reason = kGoalStopReason;
+  return stop;
 }
 
 std::vector<TrajectoryPoint> LocalPlannerNode::buildRouteFollowingPath(
@@ -555,41 +614,8 @@ std::vector<TrajectoryPoint> LocalPlannerNode::buildRouteFollowingPath(
   return path;
 }
 
-void LocalPlannerNode::applyStopConstraint(
-  std::vector<TrajectoryPoint> & path, bool is_traffic_light_stop) const
-{
-  if (path.empty()) {
-    return;
-  }
-
-  const auto stop_speed_cap = static_cast<decltype(path.front().max_velocity_mps)>(
-    std::max(0.0, std::min(current_speed_limit_, stop_creep_speed_)));
-
-  for (auto & pt : path) {
-    pt.max_velocity_mps = std::min(pt.max_velocity_mps, stop_speed_cap);
-  }
-
-  auto & stop_pt = path.back();
-  stop_pt.max_velocity_mps = 0.0;
-  stop_pt.is_stop_point = true;
-  stop_pt.stop_reason = is_traffic_light_stop ? "traffic_light" : "obstacle";
-
-  double dist_to_stop = 0.0;
-  for (int j = static_cast<int>(path.size()) - 2; j >= 0; --j) {
-    const double dx = path[j + 1].pose.x - path[j].pose.x;
-    const double dy = path[j + 1].pose.y - path[j].pose.y;
-    dist_to_stop += std::hypot(dx, dy);
-
-    if (dist_to_stop <= stop_creep_distance_) {
-      path[j].max_velocity_mps = std::min(path[j].max_velocity_mps, stop_speed_cap);
-    } else {
-      break;
-    }
-  }
-}
-
 std::vector<TrajectoryPoint> LocalPlannerNode::smoothRouteFollowingPath(
-  std::vector<TrajectoryPoint> path, bool is_stopping, bool is_traffic_light_stop) const
+  std::vector<TrajectoryPoint> path) const
 {
   if (!enable_path_smoothing_ || path.size() < 3) {
     return path;
@@ -601,15 +627,7 @@ std::vector<TrajectoryPoint> LocalPlannerNode::smoothRouteFollowingPath(
   }
 
   auto smoothed = spline.resample(min_waypoint_spacing_);
-  if (smoothed.empty()) {
-    return path;
-  }
-
-  if (is_stopping) {
-    applyStopConstraint(smoothed, is_traffic_light_stop);
-  }
-
-  return smoothed;
+  return smoothed.empty() ? path : smoothed;
 }
 
 Pose LocalPlannerNode::getCurrentEgoPose() const
@@ -660,7 +678,7 @@ RouteCorridor LocalPlannerNode::buildRouteCorridor(std::size_t start_idx, std::s
   }
 
   const bool is_avoidance =
-    (current_behavior_.behavior == planning_msgs::msg::BehaviorCommand::AVOID_STATIC_OBSTACLE);
+    (current_behavior_.maneuver == planning_msgs::msg::BehaviorCommand::MANEUVER_AVOID_OBSTACLE);
   const double width_scale = is_avoidance ? avoidance_corridor_multiplier_ : 1.0;
 
   corridor.centerline.reserve(end_idx - start_idx + 1);
@@ -668,9 +686,24 @@ RouteCorridor LocalPlannerNode::buildRouteCorridor(std::size_t start_idx, std::s
 
   for (std::size_t i = start_idx; i <= end_idx; ++i) {
     const auto & wp = waypoints[i];
-    const double base_w = (wp.road_half_width > 0.01)
-                            ? std::max(0.0, wp.road_half_width - road_boundary_margin_)
-                            : fallback;
+
+    if (is_avoidance && wp.lane_half_width > 0.01) {
+      // A pass may use the ego lane and the lane to its left, never the shoulder on the
+      // right. The route runs on the ego lane center, so the band between the right edge
+      // of the ego lane and the left edge of the next lane is centered one lane half-width
+      // to the left. (A corridor centered on the ego lane let Hybrid A* plan the pass onto
+      // the right verge in CARLA.)
+      const double shift = wp.lane_half_width;
+      const double half = std::max(0.0, 2.0 * wp.lane_half_width - road_boundary_margin_);
+      corridor.centerline.push_back(
+        {wp.x - shift * std::sin(wp.heading), wp.y + shift * std::cos(wp.heading), half});
+      max_w = std::max(max_w, half);
+      continue;
+    }
+
+    const double base_w = (wp.road_half_width > 0.01) ?
+      std::max(0.0, wp.road_half_width - road_boundary_margin_) :
+      fallback;
 
     double pw = base_w * width_scale;
     if (is_avoidance) {
@@ -774,20 +807,3 @@ double LocalPlannerNode::quaternionToYaw(const geometry_msgs::msg::Quaternion & 
 }
 
 }  // namespace local_planner
-
-int main(int argc, char ** argv)
-{
-  rclcpp::init(argc, argv);
-
-  try {
-    auto node = std::make_shared<local_planner::LocalPlannerNode>();
-    rclcpp::spin(node);
-  } catch (const std::exception & e) {
-    RCLCPP_FATAL(rclcpp::get_logger("local_planner_node"), "Fatal: %s", e.what());
-    rclcpp::shutdown();
-    return 1;
-  }
-
-  rclcpp::shutdown();
-  return 0;
-}

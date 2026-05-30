@@ -1,3 +1,6 @@
+// Copyright 2026 Abdelrahman Eldesouky
+// SPDX-License-Identifier: MIT
+
 #include "local_planner/hybrid_astar.hpp"
 
 #include <algorithm>

@@ -1,10 +1,13 @@
+// Copyright 2026 Abdelrahman Eldesouky
+// SPDX-License-Identifier: MIT
+
 #ifndef LOCAL_PLANNER__AVOIDANCE_LATCH_HPP_
 #define LOCAL_PLANNER__AVOIDANCE_LATCH_HPP_
 
 #include <optional>
-#include <rclcpp/rclcpp.hpp>
 #include <vector>
 
+#include <rclcpp/rclcpp.hpp>
 #include "local_planner/planning_types.hpp"
 
 namespace local_planner
@@ -22,7 +25,7 @@ namespace local_planner
  * - `latched_path_`          : the cached Hybrid A* trajectory.
  * - `latched_obstacle_`      : the farthest obstacle circle at latch time.
  * - `consecutive_failures_`  : A* failure counter; resets the latch after
- *                               kMaxFailures to allow fallback to WAIT_BEHIND.
+ *                               kMaxFailures so the vehicle stops behind the obstacle.
  *
  * ## Lifecycle
  * 1. `reset()`: on new route or behavior clearing avoidance.
@@ -63,8 +66,8 @@ public:
   /**
    * @brief Record one A* planning failure.
    *
-   * Auto-resets the latch when kMaxFailures is reached so the behavior
-   * tree can fall through to WAIT_BEHIND_OBSTACLE.
+   * Auto-resets the latch when kMaxFailures is reached so the vehicle stops
+   * behind the obstacle (lead-vehicle stop) instead of retrying forever.
    *
    * @param logger ROS logger used to emit a warning on auto-reset.
    * @return True if the failure limit was reached and the latch was cleared.
@@ -72,16 +75,16 @@ public:
   bool recordFailure(const rclcpp::Logger & logger);
 
   /// Reset only the failure counter (called after a successful plan).
-  void resetFailureCount() { consecutive_failures_ = 0; }
+  void resetFailureCount() {consecutive_failures_ = 0;}
 
   /// True while a committed avoidance path is held.
-  bool isLatched() const { return latched_; }
+  bool isLatched() const {return latched_;}
 
   /// Failure counter value (for diagnostics).
-  int consecutiveFailures() const { return consecutive_failures_; }
+  int consecutiveFailures() const {return consecutive_failures_;}
 
   /// The cached avoidance trajectory (valid only while isLatched()).
-  const std::vector<TrajectoryPoint> & latchedPath() const { return latched_path_; }
+  const std::vector<TrajectoryPoint> & latchedPath() const {return latched_path_;}
 
   /**
    * @brief True once the latched obstacle circle is release_distance_ behind the ego.

@@ -1,3 +1,6 @@
+// Copyright 2026 Abdelrahman Eldesouky
+// SPDX-License-Identifier: MIT
+
 #ifndef LOCAL_PLANNER__CUBIC_SPLINE_HPP_
 #define LOCAL_PLANNER__CUBIC_SPLINE_HPP_
 
@@ -54,12 +57,12 @@ public:
   /**
    * @brief True if the spline was successfully fitted and can be resampled.
    */
-  bool valid() const { return valid_; }
+  bool valid() const {return valid_;}
 
   /**
    * @brief Total arc length of the fitted spline [m].
    */
-  double length() const { return total_length_; }
+  double length() const {return total_length_;}
 
 private:
   /**

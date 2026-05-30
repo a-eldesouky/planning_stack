@@ -1,9 +1,13 @@
+// Copyright 2026 Abdelrahman Eldesouky
+// SPDX-License-Identifier: MIT
+
 #ifndef LOCAL_PLANNER__STOP_LATCH_HPP_
 #define LOCAL_PLANNER__STOP_LATCH_HPP_
 
-#include <rclcpp/rclcpp.hpp>
+#include <string>
 #include <vector>
 
+#include <rclcpp/rclcpp.hpp>
 #include "local_planner/planning_types.hpp"
 
 namespace local_planner
@@ -13,10 +17,11 @@ namespace local_planner
  * @class StopLatch
  * @brief Manages the "committed stop point" state machine.
  *
- * When a stopping behavior (STOP_AT_TRAFFIC_LIGHT, WAIT_BEHIND_OBSTACLE) brings
- * the ego within `commit_distance` of the planned stop point, the stop location
- * is latched. The latch prevents a one-cycle behavior dropout from
- * re-accelerating the vehicle before the light turns green or the obstacle clears.
+ * When a traffic-light stop brings the ego within `commit_distance` of the stop
+ * point, the stop location is latched. The latch prevents a one-cycle dropout of
+ * the light state from re-accelerating the vehicle before the light turns green.
+ * Lead-vehicle stops are not latched: they move with the leader. While latched,
+ * the node still applies any nearer stop (e.g. a car in front) on top of it.
  *
  * ## Owned state
  * - `committed_`   : latch flag.
@@ -31,8 +36,9 @@ namespace local_planner
 class StopLatch
 {
 public:
-  /// Minimum consecutive non-stopping ticks before the latch can be released.
-  static constexpr int kRequiredClearTicks{30};
+  /// Consecutive non-stopping ticks before the latch can be released (1 s at 10 Hz).
+  /// Long enough to ride out a dropped light message, short enough not to sit on a green.
+  static constexpr int kRequiredClearTicks{10};
 
   /**
    * @param commit_distance Distance to the stop point that arms the latch [m].
@@ -46,13 +52,14 @@ public:
    * @brief Arm the latch at the given stop-point location.
    * @param stop_x Stop point x in map frame [m].
    * @param stop_y Stop point y in map frame [m].
+   * @param reason Reason string recorded on the final creep-trajectory point.
    */
-  void commit(double stop_x, double stop_y);
+  void commit(double stop_x, double stop_y, std::string reason);
 
   // Query / update
 
   /// True when a stop point is currently committed.
-  bool isCommitted() const { return committed_; }
+  bool isCommitted() const {return committed_;}
 
   /**
    * @brief Evaluate and act on the committed stop.
@@ -84,10 +91,11 @@ public:
    * @param ego          Current ego pose.
    * @param trajectory   The current stopping trajectory.
    * @param logger       ROS logger.
+   * @param reason       Reason string to record on commit (e.g. "traffic_light_committed").
    */
   void maybeCommit(
     const Pose & ego, const std::vector<TrajectoryPoint> & trajectory,
-    const rclcpp::Logger & logger);
+    const rclcpp::Logger & logger, std::string reason);
 
 private:
   double commit_distance_;
@@ -96,6 +104,7 @@ private:
   bool committed_{false};
   double stop_x_{0.0};
   double stop_y_{0.0};
+  std::string stop_reason_{"stop_committed"};
   int non_stopping_ticks_{0};
 };
 

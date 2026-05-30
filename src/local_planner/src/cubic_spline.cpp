@@ -1,3 +1,6 @@
+// Copyright 2026 Abdelrahman Eldesouky
+// SPDX-License-Identifier: MIT
+
 #include "local_planner/cubic_spline.hpp"
 
 #include <algorithm>
@@ -92,10 +95,10 @@ CubicSpline CubicSpline::fit(const std::vector<TrajectoryPoint> & control_points
 
       // Right-hand side = 6 * divided difference of first differences
       rhsx[i] = 6.0 * ((control_points[i + 2].pose.x - control_points[i + 1].pose.x) / h[i + 1] -
-                       (control_points[i + 1].pose.x - control_points[i].pose.x) / h[i]);
+        (control_points[i + 1].pose.x - control_points[i].pose.x) / h[i]);
 
       rhsy[i] = 6.0 * ((control_points[i + 2].pose.y - control_points[i + 1].pose.y) / h[i + 1] -
-                       (control_points[i + 1].pose.y - control_points[i].pose.y) / h[i]);
+        (control_points[i + 1].pose.y - control_points[i].pose.y) / h[i]);
     }
 
     // Thomas algorithm: forward elimination
@@ -146,14 +149,14 @@ CubicSpline CubicSpline::fit(const std::vector<TrajectoryPoint> & control_points
     // x(t) = ax + bx*t + cx*t² + dx*t³
     seg.ax = control_points[i].pose.x;
     seg.bx = (control_points[i + 1].pose.x - control_points[i].pose.x) / h[i] -
-             h[i] * (2.0 * Mx[i] + Mx[i + 1]) / 6.0;
+      h[i] * (2.0 * Mx[i] + Mx[i + 1]) / 6.0;
     seg.cx = Mx[i] / 2.0;
     seg.dx = (Mx[i + 1] - Mx[i]) / (6.0 * h[i]);
 
     // y(t) = ay + by*t + cy*t² + dy*t³
     seg.ay = control_points[i].pose.y;
     seg.by = (control_points[i + 1].pose.y - control_points[i].pose.y) / h[i] -
-             h[i] * (2.0 * My[i] + My[i + 1]) / 6.0;
+      h[i] * (2.0 * My[i] + My[i + 1]) / 6.0;
     seg.cy = My[i] / 2.0;
     seg.dy = (My[i + 1] - My[i]) / (6.0 * h[i]);
 

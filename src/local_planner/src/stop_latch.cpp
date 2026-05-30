@@ -1,5 +1,9 @@
+// Copyright 2026 Abdelrahman Eldesouky
+// SPDX-License-Identifier: MIT
+
 #include "local_planner/stop_latch.hpp"
 
+#include <algorithm>
 #include <cmath>
 
 namespace local_planner
@@ -10,11 +14,12 @@ StopLatch::StopLatch(double commit_distance, double creep_speed)
 {
 }
 
-void StopLatch::commit(double stop_x, double stop_y)
+void StopLatch::commit(double stop_x, double stop_y, std::string reason)
 {
   committed_ = true;
   stop_x_ = stop_x;
   stop_y_ = stop_y;
+  stop_reason_ = std::move(reason);
 }
 
 bool StopLatch::update(
@@ -66,12 +71,18 @@ bool StopLatch::update(
   committed_pose.x = stop_x_;
   committed_pose.y = stop_y_;
 
-  trajectory_out.clear();
-  trajectory_out.reserve(5);
+  // One point every 0.5 m. With only a handful of points the velocity profile interpolates
+  // linearly to zero over metres and the car crawls toward the line.
+  constexpr double kPointSpacing = 0.5;
+  const std::size_t stop_hold_points =
+    std::max<std::size_t>(
+    2, static_cast<std::size_t>(std::ceil(dist_to_stop / kPointSpacing)) + 1);
 
-  constexpr std::size_t kStopHoldPoints = 5;
-  for (std::size_t i = 0; i < kStopHoldPoints; ++i) {
-    const double ratio = static_cast<double>(i) / static_cast<double>(kStopHoldPoints - 1);
+  trajectory_out.clear();
+  trajectory_out.reserve(stop_hold_points);
+
+  for (std::size_t i = 0; i < stop_hold_points; ++i) {
+    const double ratio = static_cast<double>(i) / static_cast<double>(stop_hold_points - 1);
 
     TrajectoryPoint pt;
     pt.pose.x = ego.x + ratio * dx;
@@ -82,13 +93,13 @@ bool StopLatch::update(
     pt.is_stop_point = false;
     pt.stop_reason = {};
 
-    if (i + 1 == kStopHoldPoints) {
+    if (i + 1 == stop_hold_points) {
       // Final point: full stop at the committed location.
       pt.pose.x = committed_pose.x;
       pt.pose.y = committed_pose.y;
       pt.max_velocity_mps = 0.0;
       pt.is_stop_point = true;
-      pt.stop_reason = "traffic_light_committed";
+      pt.stop_reason = stop_reason_;
     }
 
     trajectory_out.push_back(pt);
@@ -103,7 +114,8 @@ bool StopLatch::update(
 }
 
 void StopLatch::maybeCommit(
-  const Pose & ego, const std::vector<TrajectoryPoint> & trajectory, const rclcpp::Logger & logger)
+  const Pose & ego, const std::vector<TrajectoryPoint> & trajectory, const rclcpp::Logger & logger,
+  std::string reason)
 {
   if (trajectory.empty()) {
     return;
@@ -116,7 +128,7 @@ void StopLatch::maybeCommit(
     return;
   }
 
-  commit(stop_pt.pose.x, stop_pt.pose.y);
+  commit(stop_pt.pose.x, stop_pt.pose.y, std::move(reason));
 
   RCLCPP_INFO(
     logger, "[StopLatch] Committed at (%.1f, %.1f), dist=%.2f m", stop_x_, stop_y_, dist_to_stop);
