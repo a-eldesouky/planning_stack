@@ -10,12 +10,19 @@
     a_max:       2.0      # m/s²
     a_dec:       3.0      # m/s²
 
-    #  Jerk
-    j_max: 1.5            # m/s³
-
     #  Curvature-based speed reduction
     a_lat_max:               2.5     # m/s²
     min_curvature_threshold: 0.0001  # 1/m  (ignore below 10 km radius)
+    curvature_window:        2.0     # m, cap with the max curvature this far either side (car lags the path)
 
     #  Numerical stability
     min_ds:            0.01   # m
+
+    #  Jerk filter (QP, OSQP) on top of the forward/backward profile
+    enable_jerk_filter: true
+    jerk_max:           1.5   # m/s³
+    jerk_min:          -1.5   # m/s³
+    jerk_weight:        0.1   # smoothness weight on squared jerk
+    over_v_weight:      10000.0
+    over_a_weight:      10000.0
+    over_j_weight:      1000.0

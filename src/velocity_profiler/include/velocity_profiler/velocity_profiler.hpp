@@ -1,11 +1,17 @@
+// Copyright 2026 Abdelrahman Eldesouky
+// SPDX-License-Identifier: MIT
+
 #ifndef VELOCITY_PROFILER__VELOCITY_PROFILER_HPP_
 #define VELOCITY_PROFILER__VELOCITY_PROFILER_HPP_
 
 #include <algorithm>
 #include <cmath>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#include "velocity_profiler/jerk_filter.hpp"
 
 namespace velocity_profiler
 {
@@ -44,12 +50,39 @@ struct ProfilerParams
 
   double a_max{2.0};  ///< [m/s²] max longitudinal acceleration
   double a_dec{3.0};  ///< [m/s²] max deceleration
-  double j_max{1.5};  ///< [m/s³] max jerk (heuristic smoothing)
 
   double a_lat_max{2.5};                 ///< [m/s²] max lateral acceleration for curvature cap
   double min_curvature_threshold{1e-4};  ///< [1/m] ignore curvature below this
+  /// [m] curvature cap uses the max |kappa| this far either side
+  double curvature_window{2.0};
 
   double min_ds{0.01};  ///< [m] minimum arc step (numerical stability)
+
+  bool enable_jerk_filter{true};  ///< smooth the forward/backward result with the jerk QP
+  double jerk_max{1.5};           ///< [m/s³]
+  double jerk_min{-1.5};          ///< [m/s³]
+  double jerk_weight{0.1};        ///< smoothness weight on squared jerk
+  double over_v_weight{1e4};      ///< penalty on speed above the forward/backward bound
+  double over_a_weight{1e4};      ///< penalty on acceleration outside [-a_dec, a_max]
+  double over_j_weight{1e3};      ///< penalty on jerk outside [jerk_min, jerk_max]
+};
+
+/**
+ * @brief Acceleration the previous plan had at the ego position, and how long ago it was made.
+ */
+struct PreviousAccel
+{
+  double accel{0.0};  ///< [m/s²]
+  double dt{0.1};     ///< [s] time since the previous plan
+};
+
+/**
+ * @brief What generate() did, for logging.
+ */
+struct GenerateInfo
+{
+  bool jerk_filter_used{false};    ///< true when the QP result is the output
+  std::string jerk_filter_status;  ///< solver status, or why the QP was skipped
 };
 
 /**
@@ -72,19 +105,27 @@ public:
   explicit VelocityProfiler(const ProfilerParams & params);
 
   void setParams(const ProfilerParams & params);
-  const ProfilerParams & params() const { return params_; }
+  const ProfilerParams & params() const {return params_;}
 
   /**
    * @brief Generate velocity profile.
    *
-   * @param wps       Waypoints from the local planner (max_velocity_mps + is_stop_point filled).
-   * @param ego_speed Current ego speed [m/s]: used as v[0] in the forward pass.
-   * @return          Same waypoints with velocity/acceleration/time_from_start filled.
+   * @param wps           Waypoints from the local planner, with max_velocity_mps and
+   *                      is_stop_point filled.
+   * @param ego_speed     Current ego speed [m/s]: used as v[0] in the forward pass.
+   * @param previous      Acceleration the previous plan had at the ego position, if known:
+   *                      the jerk filter limits the jump from it over previous->dt.
+   * @param info          Optional: filled with whether the jerk filter result was used.
+   * @return              Same waypoints with velocity/acceleration/time_from_start filled.
    *
-   * @throws std::invalid_argument if wps.size() < 2
+   * A single waypoint is returned with zero speed. If the jerk filter is disabled or its
+   * QP fails, the forward/backward result is returned.
+   *
+   * @throws std::invalid_argument if wps is empty
    */
   std::vector<StampedWaypoint> generate(
-    std::vector<StampedWaypoint> wps, double ego_speed) const;
+    std::vector<StampedWaypoint> wps, double ego_speed,
+    std::optional<PreviousAccel> previous = std::nullopt, GenerateInfo * info = nullptr) const;
 
 private:
   void computeGeometry(std::vector<StampedWaypoint> & wps) const;
@@ -121,11 +162,21 @@ private:
     std::vector<StampedWaypoint> & wps, const std::vector<int> & stop_indices) const;
 
   /**
-   * @brief Apply jerk smoothing to the velocity profile.
-   * 
-   * @param wps 
+   * @brief Replace the speeds with the jerk-filtered QP result when it solves.
+   *
+   * The QP is bounded by the current (forward/backward) speeds, so the result is never
+   * faster than them and stops stay at zero.
+   * @return true if the QP result was applied.
    */
-  void jerkSmoothing(std::vector<StampedWaypoint> & wps) const;
+  bool applyJerkFilter(
+    std::vector<StampedWaypoint> & wps, std::optional<PreviousAccel> previous,
+    std::string & status) const;
+
+  /// Lower speeds so that v[i]^2 <= v[i-1]^2 + 2 * a_max * ds[i] for every i.
+  void limitAcceleration(std::vector<StampedWaypoint> & wps) const;
+
+  /// Lower speeds so that v[i]^2 <= v[i+1]^2 + 2 * a_dec * ds[i+1] for every i.
+  void limitDeceleration(std::vector<StampedWaypoint> & wps) const;
 
   /**
    * @brief Fill time_from_start based on velocity and ds.

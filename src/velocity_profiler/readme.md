@@ -14,7 +14,6 @@ The velocity profiler uses:
 - ego vehicle odometry
 - curvature-based speed reduction
 - acceleration and deceleration limits
-- jerk smoothing
 
 The output trajectory is published for the controller and can also be visualized/debugged in RViz2.
 
@@ -59,7 +58,7 @@ VelocityProfiler Library
         ↓
 Geometry + Speed Caps + Stop Constraints
         ↓
-Forward Pass + Backward Pass + Jerk Smoothing
+Forward Pass + Backward Pass
         ↓
 planning_msgs/Trajectory
 ```
@@ -82,8 +81,8 @@ Responsibilities:
 - apply curvature-based speed limits
 - force zero velocity at stop points
 - run acceleration-limited forward pass
-- run deceleration-limited backward pass
-- smooth the velocity profile using a jerk heuristic
+- run deceleration-limited backward pass over the whole profile
+- re-apply the acceleration and deceleration limits
 - assign acceleration and `time_from_start`
 
 This keeps the profiling logic independent from ROS 2 communication.
@@ -151,7 +150,7 @@ Forward acceleration pass
    ↓
 Backward deceleration pass
    ↓
-Jerk smoothing
+Jerk filter (QP, OSQP), bounded by the forward/backward result
    ↓
 Assign timing
    ↓
@@ -195,10 +194,10 @@ If a waypoint is marked as a stop point, the cap becomes zero.
 Curvature-based speed reduction uses the lateral acceleration relation:
 
 ```text
-v_curve = sqrt(a_lat_max / |curvature|)
+v_curve = sqrt(a_lat_max / max |curvature| within ±curvature_window)
 ```
 
-This reduces speed in sharp turns and keeps the profile more suitable for vehicle tracking.
+The curvature used at each point is the largest one within `curvature_window` (2 m) on either side. The car lags the path by about a metre, so with each point's own curvature the profile allowed full acceleration right after the apex while the car was still turning; in CARLA the peak lateral acceleration came at turn exit. With the window, the peak on Town01's two tightest right turns fell from about 2.6-2.7 to 1.6-2.2 m/s²; the wider left turns still reach 2.7-3.5 m/s².
 
 ## Forward Pass
 
@@ -214,26 +213,41 @@ This prevents sudden jumps from low speed to high speed.
 
 The backward pass enforces stopping and deceleration feasibility.
 
-Stop points are collected from:
+Stop points come from explicit `is_stop_point` flags. The last waypoint is not treated as a stop, because the trajectory is a receding-horizon window rather than the full route.
 
-- explicit `is_stop_point` flags
-- the last waypoint, which is always treated as a final stop
+The profiler:
 
-For each stop index, the profiler:
+- forces zero velocity at each stop point and after it
+- sweeps backward over the whole profile so that `v[i]^2 <= v[i+1]^2 + 2 * a_dec * ds`
 
-- forces zero velocity at the stop point
-- forces zero velocity after the stop point
-- sweeps backward to ensure deceleration is feasible
+Sweeping the whole profile, not only from stop points, matters because a drop in the speed cap (curve entry, a speed-limited zone) needs a braking ramp too.
 
-This is important for traffic lights, goal stops, and committed stop behavior from upstream planners.
+After the backward pass both limit sweeps run once more. The result always satisfies `a_max` and `a_dec` between every pair of points, which `tests/test_velocity_profiler.cpp` checks.
 
-## Jerk Smoothing
+## Jerk filter
 
-After the forward and backward passes, the profiler applies a simple jerk-smoothing heuristic.
+The forward/backward profile meets the speed caps, stops and acceleration limits but switches acceleration instantly, so its jerk is unbounded (23-43 m/s³ on test windows). A QP smooths it, in the spirit of Autoware's jerk-filtered smoother (`jerk_filter.{hpp,cpp}`, solved with OSQP):
 
-The smoother checks acceleration changes between neighboring trajectory segments and clips velocity changes when the estimated jerk exceeds the configured limit.
+- variables `b_i = v_i²` and `a_i`, linked by `b_{i+1} - b_i = 2 a_i ds_i` (linear)
+- maximize speed, plus `jerk_weight` on squared jerk, with jerk approximated as `(a_{i+1} - a_i) · v / ds`
+- `b_i ≤ v_fb_i²`, where `v_fb` is the forward/backward result; hard (no slack) wherever `v_fb` is 0, so stops stay exact
+- `b_0` is the start speed; acceleration in `[-a_dec, a_max]` and jerk in `[jerk_min, jerk_max]` are soft (heavily weighted slack), so the problem is always feasible
+- the node passes the acceleration the previous plan had at the ego position and the time since it, so the jump between consecutive plans is jerk-limited too
 
-This helps reduce aggressive acceleration transitions before the trajectory reaches the controller.
+Because the QP is bounded by the forward/backward speeds it can only slow down, never add a stop or brake late; a final pair of limit sweeps removes the solver's tolerance residue. If the QP does not solve, the forward/backward profile is published and a warning logged.
+
+An earlier version ran a jerk heuristic instead (lowering speeds where discrete jerk exceeded a limit). On short windows it set the point next to the car to 0 m/s and left the car stuck 1.7 m behind a queued vehicle in CARLA. `NoPhantomStopBeforeANearbyStop` still guards against that; the QP keeps about 0.9 m/s there.
+
+Measured in CARLA, Town01, the same 100 m leg from rest to a goal stop (vehicle odometry, final 1.5 s brake hold excluded since that is the controller):
+
+| | forward/backward only | with jerk filter |
+| --- | --- | --- |
+| jerk RMS | 3.50 m/s³ | 0.92 m/s³ |
+| jerk max | 13.9 m/s³ | 7.3 m/s³ |
+| peak braking | -3.17 m/s² | -1.37 m/s² |
+| 95 % top speed → stop | 4.0 s | 6.8 s |
+
+The smoother stop costs time; a more negative `jerk_min` shortens it. Solve time is 0.2-20 ms for 6-100 points.
 
 ## Timing Assignment
 
@@ -291,12 +305,16 @@ Important parameters:
 | `max_speed`               | Absolute maximum speed                                       |
 | `a_max`                   | Maximum longitudinal acceleration                            |
 | `a_dec`                   | Maximum longitudinal deceleration                            |
-| `j_max`                   | Maximum jerk used by the smoothing heuristic                 |
 | `a_lat_max`               | Maximum lateral acceleration used for curvature speed limits |
 | `min_curvature_threshold` | Curvature threshold below which curvature is ignored         |
+| `curvature_window`        | The curve cap uses the largest curvature this far either side [m] |
 | `min_ds`                  | Minimum segment distance for numerical stability             |
+| `enable_jerk_filter`      | Run the jerk QP on top of the forward/backward profile       |
+| `jerk_max` / `jerk_min`   | Jerk limits for the QP [m/s³] (1.5 / -1.5)                   |
+| `jerk_weight`             | Smoothness weight on squared jerk                            |
+| `over_v_weight`, `over_a_weight`, `over_j_weight` | Penalties on speed, acceleration and jerk slack |
 
-The YAML also contains behavior-related values such as creep speeds and stop preview distance. The current node mainly relies on trajectory-encoded constraints from the local planner rather than directly subscribing to behavior states.
+The node relies on constraints encoded in the trajectory by the local planner rather than subscribing to behavior states. `trajectory_timeout` (default 0.5 s) drops the last profile if no new trajectory arrives, so a stale profile is never republished.
 
 ## Package Structure
 
@@ -307,13 +325,17 @@ velocity_profiler/
 ├── config/
 │   └── velocity_profiler_params.yaml
 ├── include/velocity_profiler/
+│   ├── jerk_filter.hpp
 │   ├── velocity_profiler.hpp
 │   └── velocity_profiler_node.hpp
 ├── launch/
 │   └── velocity_profiler.launch.py
-└── src/
-    ├── velocity_profiler.cpp
-    └── velocity_profiler_node.cpp
+├── src/
+│   ├── jerk_filter.cpp
+│   ├── velocity_profiler.cpp
+│   └── velocity_profiler_node.cpp
+└── tests/
+    └── test_velocity_profiler.cpp
 ```
 
 ## Dependencies
@@ -336,6 +358,7 @@ ROS dependencies:
 - `tf2`
 - `tf2_ros`
 - `tf2_geometry_msgs`
+- `osqp_vendor` (OSQP 0.6)
 - `ament_cmake`
 
 ## Build

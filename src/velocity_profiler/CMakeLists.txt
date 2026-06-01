@@ -15,9 +15,12 @@ find_package(planning_msgs          REQUIRED)
 find_package(tf2                    REQUIRED)
 find_package(tf2_ros                REQUIRED)
 find_package(tf2_geometry_msgs      REQUIRED)
+find_package(osqp_vendor            REQUIRED)
+find_package(osqp                   REQUIRED)
 
 add_library(velocity_profiler_lib SHARED
   src/velocity_profiler.cpp
+  src/jerk_filter.cpp
 )
 
 target_include_directories(velocity_profiler_lib
@@ -25,6 +28,9 @@ target_include_directories(velocity_profiler_lib
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>
 )
+
+# PRIVATE: osqp's include directory has generic header names (types.h, constants.h).
+target_link_libraries(velocity_profiler_lib PRIVATE osqp::osqp)
 
 target_compile_features(velocity_profiler_lib PUBLIC cxx_std_17)
 
@@ -47,6 +53,12 @@ ament_target_dependencies(velocity_profiler_node
   tf2_ros
   tf2_geometry_msgs
 )
+
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_velocity_profiler tests/test_velocity_profiler.cpp)
+  target_link_libraries(test_velocity_profiler velocity_profiler_lib)
+endif()
 
 install(TARGETS
   velocity_profiler_lib

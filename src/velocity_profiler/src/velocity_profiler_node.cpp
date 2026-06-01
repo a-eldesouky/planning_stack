@@ -1,3 +1,6 @@
+// Copyright 2026 Abdelrahman Eldesouky
+// SPDX-License-Identifier: MIT
+
 #include "velocity_profiler/velocity_profiler_node.hpp"
 
 #include <tf2/LinearMath/Matrix3x3.h>
@@ -6,6 +9,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <limits>
+
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
 
 using namespace std::chrono_literals;
@@ -14,7 +19,8 @@ namespace velocity_profiler
 {
 
 VelocityProfilerNode::VelocityProfilerNode(const rclcpp::NodeOptions & options)
-: rclcpp::Node("velocity_profiler_node", options), profiler_(ProfilerParams{})
+: rclcpp::Node("velocity_profiler_node", options), profiler_(ProfilerParams{}),
+  last_trajectory_update_(now())
 {
   RCLCPP_INFO(get_logger(), "=== Velocity Profiler Node Starting ===");
 
@@ -25,8 +31,8 @@ VelocityProfilerNode::VelocityProfilerNode(const rclcpp::NodeOptions & options)
   RCLCPP_INFO(
     get_logger(),
     "Velocity Profiler ready | cruise=%.1f km/h | a_max=%.1f m/s² | "
-    "a_dec=%.1f m/s² | j_max=%.1f m/s³",
-    params_.cruise_speed * 3.6, params_.a_max, params_.a_dec, params_.j_max);
+    "a_dec=%.1f m/s²",
+    params_.cruise_speed * 3.6, params_.a_max, params_.a_dec);
   RCLCPP_INFO(
     get_logger(),
     "Subscriptions: /local_planner/trajectory + /carla/ego_vehicle/odometry only."
@@ -39,12 +45,21 @@ void VelocityProfilerNode::loadParams()
   params_.max_speed = declare_parameter<double>("max_speed", 13.89);
   params_.a_max = declare_parameter<double>("a_max", 2.0);
   params_.a_dec = declare_parameter<double>("a_dec", 3.0);
-  params_.j_max = declare_parameter<double>("j_max", 1.5);
   params_.a_lat_max = declare_parameter<double>("a_lat_max", 2.5);
   params_.min_curvature_threshold = declare_parameter<double>("min_curvature_threshold", 1e-4);
+  params_.curvature_window = declare_parameter<double>("curvature_window", 2.0);
   params_.min_ds = declare_parameter<double>("min_ds", 0.01);
 
+  params_.enable_jerk_filter = declare_parameter<bool>("enable_jerk_filter", true);
+  params_.jerk_max = declare_parameter<double>("jerk_max", 1.5);
+  params_.jerk_min = declare_parameter<double>("jerk_min", -1.5);
+  params_.jerk_weight = declare_parameter<double>("jerk_weight", 0.1);
+  params_.over_v_weight = declare_parameter<double>("over_v_weight", 1e4);
+  params_.over_a_weight = declare_parameter<double>("over_a_weight", 1e4);
+  params_.over_j_weight = declare_parameter<double>("over_j_weight", 1e3);
+
   map_frame_ = declare_parameter<std::string>("map_frame", "map");
+  trajectory_timeout_ = declare_parameter<double>("trajectory_timeout", 0.5);
 
   // ego_speed is the only runtime context needed from outside
   ego_speed_ = 0.0;
@@ -55,11 +70,11 @@ void VelocityProfilerNode::createInterfaces()
   //  Subscriptions
   sub_trajectory_ = create_subscription<planning_msgs::msg::Trajectory>(
     "/local_planner/trajectory", rclcpp::QoS(10),
-    [this](const planning_msgs::msg::Trajectory::SharedPtr msg) { onTrajectory(msg); });
+    [this](const planning_msgs::msg::Trajectory::SharedPtr msg) {onTrajectory(msg);});
 
   sub_odometry_ = create_subscription<nav_msgs::msg::Odometry>(
     "/carla/ego_vehicle/odometry", rclcpp::QoS(10),
-    [this](const nav_msgs::msg::Odometry::SharedPtr msg) { onOdometry(msg); });
+    [this](const nav_msgs::msg::Odometry::SharedPtr msg) {onOdometry(msg);});
 
   //  Publications
   pub_trajectory_ = create_publisher<planning_msgs::msg::Trajectory>(
@@ -71,7 +86,7 @@ void VelocityProfilerNode::createInterfaces()
   pub_markers_ = create_publisher<visualization_msgs::msg::MarkerArray>(
     "/velocity_profiler/debug/markers", rclcpp::QoS(10));
 
-  publish_timer_ = create_wall_timer(100ms, [this] { onPublishTimer(); });
+  publish_timer_ = create_wall_timer(100ms, [this] {onPublishTimer();});
 }
 
 void VelocityProfilerNode::onTrajectory(const planning_msgs::msg::Trajectory::SharedPtr msg)
@@ -87,6 +102,8 @@ void VelocityProfilerNode::onTrajectory(const planning_msgs::msg::Trajectory::Sh
       pt.time_from_start.nanosec = 0;
       out.points.push_back(pt);
       current_trajectory_ = out;
+      last_profile_.clear();
+      last_trajectory_update_ = now();
       RCLCPP_DEBUG(get_logger(), "Single-point stop trajectory forwarded.");
       return;
     }
@@ -102,13 +119,60 @@ void VelocityProfilerNode::onTrajectory(const planning_msgs::msg::Trajectory::Sh
     return;
   }
 
-  // Run three-pass profiler: only ego_speed needed as external context
+  const auto previous = previousAccelAt(wps.front().x, wps.front().y);
+
   try {
-    const auto result = profiler_.generate(std::move(wps), ego_speed_);
+    GenerateInfo info;
+    auto result = profiler_.generate(std::move(wps), ego_speed_, previous, &info);
+    if (params_.enable_jerk_filter && !info.jerk_filter_used &&
+      info.jerk_filter_status != "standstill" && info.jerk_filter_status != "too few points")
+    {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 2000,
+        "Jerk filter not applied (%s): publishing the forward/backward profile",
+        info.jerk_filter_status.c_str());
+    }
     current_trajectory_ = waypointsToTrajectory(result, msg->header);
+    last_profile_ = std::move(result);
+    last_trajectory_update_ = now();
   } catch (const std::exception & ex) {
     RCLCPP_ERROR(get_logger(), "VelocityProfiler::generate() failed: %s", ex.what());
+    // Drop the stale trajectory rather than keep republishing it as if it were fresh.
+    current_trajectory_.reset();
+    last_profile_.clear();
   }
+}
+
+std::optional<PreviousAccel> VelocityProfilerNode::previousAccelAt(double x, double y) const
+{
+  // Each plan starts at the ego, so the acceleration the last plan had at this spot is what
+  // the vehicle is being asked to do right now. Too far away means a new path, and too old
+  // means the vehicle has done something else since: no anchor in either case.
+  constexpr double kMaxMatchDistance = 2.0;  // [m]
+  constexpr double kMaxAge = 0.5;            // [s]
+  constexpr double kMinAge = 0.02;           // [s] guards the jerk estimate
+  if (last_profile_.size() < 2) {
+    return std::nullopt;
+  }
+  const double age = (now() - last_trajectory_update_).seconds();
+  if (age > kMaxAge) {
+    return std::nullopt;
+  }
+  std::size_t best = 0;
+  double best_d = std::numeric_limits<double>::infinity();
+  for (std::size_t i = 0; i < last_profile_.size(); ++i) {
+    const double d = std::hypot(last_profile_[i].x - x, last_profile_[i].y - y);
+    if (d < best_d) {
+      best_d = d;
+      best = i;
+    }
+  }
+  if (best_d > kMaxMatchDistance) {
+    return std::nullopt;
+  }
+  // acceleration[i] is over the segment ending at i; take the segment leaving the point.
+  const std::size_t seg = std::min(best + 1, last_profile_.size() - 1);
+  return PreviousAccel{last_profile_[seg].acceleration, std::max(age, kMinAge)};
 }
 
 void VelocityProfilerNode::onOdometry(const nav_msgs::msg::Odometry::SharedPtr msg)
@@ -120,6 +184,14 @@ void VelocityProfilerNode::onOdometry(const nav_msgs::msg::Odometry::SharedPtr m
 void VelocityProfilerNode::onPublishTimer()
 {
   if (!current_trajectory_.has_value()) {
+    return;
+  }
+
+  if ((now() - last_trajectory_update_).seconds() > trajectory_timeout_) {
+    RCLCPP_WARN_THROTTLE(
+      get_logger(), *get_clock(), 1000,
+      "No trajectory update in over %.2f s: dropping the stale profile.", trajectory_timeout_);
+    current_trajectory_.reset();
     return;
   }
 

@@ -1,18 +1,21 @@
+// Copyright 2026 Abdelrahman Eldesouky
+// SPDX-License-Identifier: MIT
+
 #ifndef VELOCITY_PROFILER__VELOCITY_PROFILER_NODE_HPP_
 #define VELOCITY_PROFILER__VELOCITY_PROFILER_NODE_HPP_
 
 #include <memory>
-#include <nav_msgs/msg/odometry.hpp>
 #include <optional>
+#include <string>
+#include <vector>
+
+#include <nav_msgs/msg/odometry.hpp>
 #include <planning_msgs/msg/trajectory.hpp>
 #include <planning_msgs/msg/trajectory_point.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <std_msgs/msg/float32_multi_array.hpp>
-#include <string>
-#include <vector>
 #include <visualization_msgs/msg/marker.hpp>
 #include <visualization_msgs/msg/marker_array.hpp>
-
 #include "velocity_profiler/velocity_profiler.hpp"
 
 namespace velocity_profiler
@@ -74,6 +77,15 @@ private:
     const planning_msgs::msg::Trajectory & msg) const;
 
   /**
+   * @brief Acceleration of the previous profile at the point nearest (x, y).
+   *
+   * Passed to the jerk filter so consecutive plans join without an acceleration step.
+   * @return nullopt if there is no previous profile, it is more than 2 m away, or older
+   *         than 0.5 s.
+   */
+  std::optional<PreviousAccel> previousAccelAt(double x, double y) const;
+
+  /**
    * @brief Convert profiled waypoints back to a ROS trajectory message.
    *
    * @param wps Profiled waypoints.
@@ -121,7 +133,10 @@ private:
   double ego_speed_{0.0};  ///< Latest ego speed from odometry [m/s].
 
   std::optional<planning_msgs::msg::Trajectory>
-    current_trajectory_;  ///< Latest profiled trajectory.
+  current_trajectory_;    ///< Latest profiled trajectory.
+  std::vector<StampedWaypoint> last_profile_;  ///< Latest profile, for previousAccelAt().
+  rclcpp::Time last_trajectory_update_;  ///< Wall-clock receipt time of current_trajectory_.
+  double trajectory_timeout_{0.5};  ///< Max age [s] before current_trajectory_ is dropped.
 
   std::string map_frame_{"map"};  ///< Frame used for visualization markers.
 };
