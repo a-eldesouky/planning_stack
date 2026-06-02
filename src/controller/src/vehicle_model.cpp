@@ -1,3 +1,6 @@
+// Copyright 2026 Abdelrahman Eldesouky
+// SPDX-License-Identifier: MIT
+
 #include "controller/vehicle_model.hpp"
 
 #include <algorithm>
@@ -12,6 +15,24 @@ VehicleModel::VehicleModel(const VehicleModelParams & params)
 {
   if (params_.wheelbase <= 0.0) {
     throw std::invalid_argument("VehicleModel: wheelbase must be > 0");
+  }
+  if (params_.max_front_steer <= 0.0) {
+    throw std::invalid_argument("VehicleModel: max_front_steer must be > 0");
+  }
+  if (params_.max_rear_steer < 0.0) {
+    throw std::invalid_argument("VehicleModel: max_rear_steer must be >= 0");
+  }
+  if (params_.max_steering_rate <= 0.0) {
+    throw std::invalid_argument("VehicleModel: max_steering_rate must be > 0");
+  }
+  if (params_.max_accel <= 0.0) {
+    throw std::invalid_argument("VehicleModel: max_accel must be > 0");
+  }
+  if (params_.max_decel <= 0.0) {
+    throw std::invalid_argument("VehicleModel: max_decel must be > 0");
+  }
+  if (params_.rear_steering_ratio < 0.0) {
+    throw std::invalid_argument("VehicleModel: rear_steering_ratio must be >= 0");
   }
 }
 
@@ -86,6 +107,24 @@ CarlaControl VehicleModel::toCarlaControl(const ControlInput & input) const
   return cmd;
 }
 
+double VehicleModel::stoppingBrake(
+  double speed, double distance, const LongitudinalMap * map) const
+{
+  if (!std::isfinite(speed) || speed < kStandstillSpeed) {
+    return 1.0;
+  }
+  constexpr double kMinDistance = 0.05;  // [m] at or past the point: brake hard
+  const double decel = speed * speed / (2.0 * std::max(distance, kMinDistance));
+  if (map) {
+    // A throttle answer means coasting already decelerates enough: no brake, no throttle.
+    return map->command(-decel, speed).brake;
+  }
+  if (decel <= params_.coast_decel) {
+    return 0.0;
+  }
+  return std::clamp((decel - params_.coast_decel) / params_.max_decel, kMinStopBrake, 1.0);
+}
+
 double VehicleModel::computeCTE(
   const VehicleState & state, double path_x, double path_y, double path_psi)
 {
@@ -101,8 +140,10 @@ double VehicleModel::computeHeadingError(const VehicleState & state, double path
 
 double VehicleModel::normalizeAngle(double angle)
 {
-  while (angle > kPi) angle -= 2.0 * kPi;
-  while (angle < -kPi) angle += 2.0 * kPi;
+  if (!std::isfinite(angle)) {
+    return 0.0;
+  }
+  angle = std::remainder(angle, 2.0 * kPi);
   return angle;
 }
 

@@ -1,3 +1,6 @@
+// Copyright 2026 Abdelrahman Eldesouky
+// SPDX-License-Identifier: MIT
+
 #include "controller/controller_node.hpp"
 
 #include <tf2/LinearMath/Matrix3x3.h>
@@ -6,9 +9,12 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <geometry_msgs/msg/pose.hpp>
 #include <limits>
 #include <stdexcept>
+#include <string>
+
+#include <ament_index_cpp/get_package_share_directory.hpp>
+#include <geometry_msgs/msg/pose.hpp>
 
 namespace controller
 {
@@ -25,6 +31,22 @@ double yawFromPose(const geometry_msgs::msg::Pose & pose)
   return yaw;
 }
 
+// "package://<pkg>/<path>" -> <share dir of pkg>/<path>; anything else is returned as is.
+std::string resolvePackagePath(const std::string & path)
+{
+  const std::string prefix = "package://";
+  if (path.rfind(prefix, 0) != 0) {
+    return path;
+  }
+  const std::string rest = path.substr(prefix.size());
+  const auto slash = rest.find('/');
+  if (slash == std::string::npos) {
+    throw std::invalid_argument("bad package path: " + path);
+  }
+  return ament_index_cpp::get_package_share_directory(rest.substr(0, slash)) +
+         rest.substr(slash);
+}
+
 }  // namespace
 
 ControllerNode::ControllerNode(const rclcpp::NodeOptions & options)
@@ -34,10 +56,27 @@ ControllerNode::ControllerNode(const rclcpp::NodeOptions & options)
   loadParameters();
   validateParameters();
 
-  // VehicleModel owns actuator limits and CARLA conversion; PurePursuitController owns tracking logic.
+  // VehicleModel owns actuator limits and CARLA conversion; PurePursuitController owns tracking
+  // logic.
   // This keeps the ROS node mostly as an integration layer.
   vehicle_model_ = std::make_unique<VehicleModel>(model_params_);
   controller_ = std::make_unique<PurePursuitController>(controller_params_, model_params_);
+
+  if (!accel_map_path_.empty() || !brake_map_path_.empty()) {
+    if (accel_map_path_.empty() || brake_map_path_.empty()) {
+      throw std::invalid_argument(
+              "vehicle.accel_map_path and vehicle.brake_map_path must be set together");
+    }
+    accel_map_path_ = resolvePackagePath(accel_map_path_);
+    brake_map_path_ = resolvePackagePath(brake_map_path_);
+    longitudinal_map_ = std::make_unique<LongitudinalMap>(accel_map_path_, brake_map_path_);
+    RCLCPP_INFO(
+      get_logger(), "Throttle/brake from measured maps: %s, %s", accel_map_path_.c_str(),
+      brake_map_path_.c_str());
+  } else {
+    RCLCPP_WARN(
+      get_logger(), "No longitudinal map: throttle/brake scaled linearly from acceleration");
+  }
 
   createInterfaces();
 
@@ -50,42 +89,54 @@ ControllerNode::ControllerNode(const rclcpp::NodeOptions & options)
 
 void ControllerNode::declareParameters()
 {
-  // Topic parameters make the node reusable with simulation, rosbag replay, or a different planning stack.
+  // Topic parameters make the node reusable with simulation, rosbag replay, or a different
+  // planning stack.
   declare_parameter("topics.trajectory", "/velocity_profiler/trajectory");
   declare_parameter("topics.odometry", "/carla/ego_vehicle/odometry");
   declare_parameter("topics.control_cmd", "/carla/ego_vehicle/vehicle_control_cmd");
 
-  // Vehicle geometry and actuator limits. These parameters should match the CARLA ego vehicle model.
+  // Vehicle geometry and actuator limits. These parameters should match the CARLA ego vehicle
+  // model.
   declare_parameter("vehicle.wheelbase", 1.545);
   declare_parameter("vehicle.lf", 0.7725);
   declare_parameter("vehicle.lr", 0.7725);
   declare_parameter("vehicle.max_front_steer", 0.2792);
-  declare_parameter("vehicle.max_rear_steer", 0.1396);
-  declare_parameter("vehicle.max_steering_rate", 0.35);
-  declare_parameter("vehicle.max_accel", 2.0);
+  declare_parameter("vehicle.max_rear_steer", 0.2792);
+  declare_parameter("vehicle.max_steering_rate", 0.17);
+  declare_parameter("vehicle.max_accel", 3.0);
   declare_parameter("vehicle.max_decel", 4.0);
   declare_parameter("vehicle.max_throttle", 1.0);
   declare_parameter("vehicle.max_brake", 1.0);
+  declare_parameter("vehicle.coast_decel", 0.4);
+  // Measured throttle/brake response (validation/carla/longitudinal_map.py). Empty: linear.
+  declare_parameter("vehicle.accel_map_path", "");
+  declare_parameter("vehicle.brake_map_path", "");
 
-  // Rear steering is disabled by default; enable it only when the vehicle model supports double Ackermann.
+  // Rear steering exists only in the kinematic model; CARLA cannot actuate it (see
+  // validateParameters).
   declare_parameter("double_ackermann.enable_rear_steering", false);
   declare_parameter("double_ackermann.rear_steering_ratio", 0.3);
 
   // Pure Pursuit and longitudinal control tuning.
   declare_parameter("controller.reference_speed", 5.0);
-  declare_parameter("controller.lookahead_distance", 8.0);
-  declare_parameter("controller.min_lookahead_distance", 6.0);
-  declare_parameter("controller.lookahead_time_gain", 0.5);
-  declare_parameter("controller.kp_speed", 0.3);
-  declare_parameter("controller.ki_speed", 0.0);
-  declare_parameter("controller.kd_speed", 0.0);
-  declare_parameter("controller.integral_limit", 2.0);
+  declare_parameter("controller.lookahead_distance", 4.0);
+  declare_parameter("controller.min_lookahead_distance", 3.0);
+  declare_parameter("controller.lookahead_time_gain", 0.3);
+  declare_parameter("controller.speed_preview_time", 0.5);
+  declare_parameter("controller.speed_preview_min_distance", 0.5);
+  declare_parameter("controller.accel_feedforward_gain", 1.0);
+  declare_parameter("controller.kp_speed", 0.8);
+  declare_parameter("controller.ki_speed", 0.05);
+  declare_parameter("controller.kd_speed", 0.02);
+  declare_parameter("controller.integral_limit", 35.0);
   declare_parameter("controller.steer_filter_alpha", 0.7);
   declare_parameter("controller.accel_filter_alpha", 0.8);
 
-  // Runtime freshness limits. If trajectory or odometry becomes stale, the controller publishes zero.
+  // Runtime freshness limits. If trajectory or odometry becomes stale, the controller publishes
+  // zero.
   declare_parameter("control.publish_rate", 20.0);
   declare_parameter("control.trajectory_timeout", 1.0);
+  declare_parameter("control.stop_hold_distance", 0.5);
   declare_parameter("control.odometry_timeout", 0.5);
 
   // Number of forward trajectory points used by the controller after trimming near the ego pose.
@@ -110,6 +161,9 @@ void ControllerNode::loadParameters()
   model_params_.max_decel = get_parameter("vehicle.max_decel").as_double();
   model_params_.max_throttle = get_parameter("vehicle.max_throttle").as_double();
   model_params_.max_brake = get_parameter("vehicle.max_brake").as_double();
+  model_params_.coast_decel = get_parameter("vehicle.coast_decel").as_double();
+  accel_map_path_ = get_parameter("vehicle.accel_map_path").as_string();
+  brake_map_path_ = get_parameter("vehicle.brake_map_path").as_string();
   model_params_.enable_rear_steering =
     get_parameter("double_ackermann.enable_rear_steering").as_bool();
   model_params_.rear_steering_ratio =
@@ -122,6 +176,12 @@ void ControllerNode::loadParameters()
     get_parameter("controller.min_lookahead_distance").as_double();
   controller_params_.lookahead_time_gain =
     get_parameter("controller.lookahead_time_gain").as_double();
+  controller_params_.speed_preview_time =
+    get_parameter("controller.speed_preview_time").as_double();
+  controller_params_.speed_preview_min_distance =
+    get_parameter("controller.speed_preview_min_distance").as_double();
+  controller_params_.accel_feedforward_gain =
+    get_parameter("controller.accel_feedforward_gain").as_double();
   controller_params_.kp_speed = get_parameter("controller.kp_speed").as_double();
   controller_params_.ki_speed = get_parameter("controller.ki_speed").as_double();
   controller_params_.kd_speed = get_parameter("controller.kd_speed").as_double();
@@ -133,6 +193,7 @@ void ControllerNode::loadParameters()
 
   publish_rate_ = get_parameter("control.publish_rate").as_double();
   trajectory_timeout_ = get_parameter("control.trajectory_timeout").as_double();
+  stop_hold_distance_ = get_parameter("control.stop_hold_distance").as_double();
   odometry_timeout_ = get_parameter("control.odometry_timeout").as_double();
   reference_points_ = get_parameter("trajectory.reference_points").as_int();
   min_trajectory_points_ = get_parameter("trajectory.min_points").as_int();
@@ -153,30 +214,40 @@ void ControllerNode::validateParameters() const
   if (model_params_.max_front_steer <= 0.0) {
     throw std::invalid_argument("vehicle.max_front_steer must be positive");
   }
+  // With rear steering on, Pure Pursuit solves for a smaller front angle that assumes the
+  // rear axle also steers. CARLA's vehicle control has a single steer field, so the rear
+  // command would be dropped and the car would under-steer. Refuse instead.
+  if (model_params_.enable_rear_steering) {
+    throw std::invalid_argument(
+            "double_ackermann.enable_rear_steering=true is not supported: "
+            "CARLA accepts only a front steering command");
+  }
 }
 
 void ControllerNode::createInterfaces()
 {
-  // Trajectory and command topics are part of the planning/control pipeline, so reliable QoS is preferred.
+  // Trajectory and command topics are part of the planning/control pipeline, so reliable QoS is
+  // preferred.
   const auto reliable_qos = rclcpp::QoS(10).reliable();
 
-  // Odometry is high-rate sensor/state data. SensorDataQoS avoids blocking the controller on old samples.
+  // Odometry is high-rate sensor/state data. SensorDataQoS avoids blocking the controller on old
+  // samples.
   const auto sensor_qos = rclcpp::SensorDataQoS();
 
   trajectory_sub_ = create_subscription<planning_msgs::msg::Trajectory>(
     trajectory_topic_, reliable_qos,
-    [this](const planning_msgs::msg::Trajectory::ConstSharedPtr & msg) { onTrajectory(msg); });
+    [this](const planning_msgs::msg::Trajectory::ConstSharedPtr & msg) {onTrajectory(msg);});
 
   odometry_sub_ = create_subscription<nav_msgs::msg::Odometry>(
     odometry_topic_, sensor_qos,
-    [this](const nav_msgs::msg::Odometry::ConstSharedPtr & msg) { onOdometry(msg); });
+    [this](const nav_msgs::msg::Odometry::ConstSharedPtr & msg) {onOdometry(msg);});
 
   control_pub_ =
     create_publisher<carla_msgs::msg::CarlaEgoVehicleControl>(control_topic_, reliable_qos);
 
   // Fixed-rate timer decouples control output from input callback frequency.
   const auto period = std::chrono::duration<double>(controlPeriod());
-  control_timer_ = create_wall_timer(period, [this]() { onControlTimer(); });
+  control_timer_ = create_wall_timer(period, [this]() {onControlTimer();});
 
   RCLCPP_INFO(get_logger(), "Subscribing trajectory: %s", trajectory_topic_.c_str());
   RCLCPP_INFO(get_logger(), "Subscribing odometry  : %s", odometry_topic_.c_str());
@@ -185,7 +256,8 @@ void ControllerNode::createInterfaces()
 
 void ControllerNode::onTrajectory(const planning_msgs::msg::Trajectory::ConstSharedPtr & msg)
 {
-  // Empty trajectories are ignored to avoid replacing a valid previous trajectory with unusable data.
+  // Empty trajectories are ignored to avoid replacing a valid previous trajectory with unusable
+  // data.
   if (msg->points.empty()) {
     RCLCPP_WARN(get_logger(), "Received empty trajectory: ignoring");
     return;
@@ -194,7 +266,8 @@ void ControllerNode::onTrajectory(const planning_msgs::msg::Trajectory::ConstSha
   // Copy the latest trajectory so the timer callback can consume a stable snapshot.
   latest_trajectory_ = *msg;
 
-  // Use reception time for freshness because upstream message stamps may come from simulation time or bags.
+  // Use reception time for freshness because upstream message stamps may come from simulation time
+  // or bags.
   trajectory_stamp_ = now();
 }
 
@@ -216,24 +289,17 @@ void ControllerNode::onControlTimer()
 
   const VehicleState state = odomToState(*latest_odometry_);
 
-  // Trim the incoming trajectory around the ego vehicle and convert message points to controller points.
+  // Trim the incoming trajectory around the ego vehicle and convert message points to controller
+  // points.
   const auto trajectory = trajectoryToPoints(*latest_trajectory_, state);
-
-  if (static_cast<int>(trajectory.size()) < min_trajectory_points_) {
-    RCLCPP_WARN_THROTTLE(
-      get_logger(), *get_clock(), 2000, "Reference trajectory too short after trimming: %zu points",
-      trajectory.size());
-    publishZero();
-    controller_->reset();
-    return;
-  }
 
   bool should_hard_stop = false;
   std::string stop_reason = "unknown";
   double stop_distance = -1.0;
 
   // Respect stop points produced by upstream planners/profilers.
-  // The controller does not decide why to stop; it only enforces the stop when the point is close enough.
+  // The controller does not decide why to stop; it only enforces the stop when the point is close
+  // enough.
   for (const auto & pt : trajectory) {
     if (pt.is_stop_point && pt.v <= 0.05) {
       const double dx = pt.x - state.x;
@@ -246,24 +312,40 @@ void ControllerNode::onControlTimer()
       }
 
       // Close-range guard to prevent creeping through a red light, obstacle stop, or final goal.
-      if (dist_to_stop <= 1.5) {
+      if (dist_to_stop <= stop_hold_distance_) {
         should_hard_stop = true;
         break;
       }
     }
   }
 
-  if (should_hard_stop) {
-    RCLCPP_INFO_THROTTLE(
-      get_logger(), *get_clock(), 1000,
-      "Stop point reached (reason: %s, dist=%.2f m): braking to zero", stop_reason.c_str(),
-      stop_distance);
-    publishZero(1.0);
+  // Too few points left to track. If what is left is a stop (the end of a goal or stop
+  // trajectory the car has nearly reached), brake for it like any stop; otherwise there is
+  // nothing to follow, so brake gently.
+  const bool too_short = static_cast<int>(trajectory.size()) < min_trajectory_points_;
+  if (too_short && stop_distance < 0.0) {
+    RCLCPP_WARN_THROTTLE(
+      get_logger(), *get_clock(), 2000, "Reference trajectory too short after trimming: %zu points",
+      trajectory.size());
+    publishZero();
     controller_->reset();
     return;
   }
 
-  // Main control computation: lateral tracking through Pure Pursuit plus longitudinal acceleration request.
+  if (should_hard_stop || too_short) {
+    const double brake =
+      vehicle_model_->stoppingBrake(state.v, stop_distance, longitudinal_map_.get());
+    RCLCPP_INFO_THROTTLE(
+      get_logger(), *get_clock(), 1000,
+      "Stop point reached (reason: %s, dist=%.2f m, v=%.2f): brake %.2f", stop_reason.c_str(),
+      stop_distance, state.v, brake);
+    publishZero(brake);
+    controller_->reset();
+    return;
+  }
+
+  // Main control computation: lateral tracking through Pure Pursuit plus longitudinal acceleration
+  // request.
   const auto output = controller_->computeCommand(state, trajectory, controlPeriod());
   if (!output.valid) {
     RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "Controller output invalid");
@@ -288,11 +370,12 @@ void ControllerNode::onControlTimer()
 
   // Low-pass filtering reduces oscillation in throttle/brake/steering commands.
   filtered_steer_ = controller_params_.steer_filter_alpha * carla_cmd.steer +
-                    (1.0 - controller_params_.steer_filter_alpha) * filtered_steer_;
+    (1.0 - controller_params_.steer_filter_alpha) * filtered_steer_;
   filtered_accel_ = controller_params_.accel_filter_alpha * input.acceleration +
-                    (1.0 - controller_params_.accel_filter_alpha) * filtered_accel_;
+    (1.0 - controller_params_.accel_filter_alpha) * filtered_accel_;
 
-  // Re-run acceleration through the vehicle model after filtering to keep throttle/brake within limits.
+  // Re-run acceleration through the vehicle model after filtering to keep throttle/brake within
+  // limits.
   const auto filtered_input =
     vehicle_model_->clampInput(ControlInput{input.delta_front, input.delta_rear, filtered_accel_});
   const auto filtered_cmd = vehicle_model_->toCarlaControl(filtered_input);
@@ -306,10 +389,18 @@ void ControllerNode::onControlTimer()
   command.header.frame_id = latest_odometry_->header.frame_id;
   command.steer = static_cast<float>(inverted_steer);
 
-  // Use filtered_accel_ sign directly to arbitrate throttle vs brake.
-  // This avoids small numerical brake values fighting throttle near zero acceleration.
-  command.throttle = static_cast<float>(filtered_accel_ >= 0.0 ? filtered_cmd.throttle : 0.0);
-  command.brake = static_cast<float>(filtered_accel_ < 0.0 ? filtered_cmd.brake : 0.0);
+  if (longitudinal_map_) {
+    // The map knows what zero throttle already does at this speed (engine braking, drag),
+    // so a small deceleration request becomes a lighter throttle, not a brake.
+    const auto pedal = longitudinal_map_->command(filtered_input.acceleration, state.v);
+    command.throttle = static_cast<float>(std::min(pedal.throttle, model_params_.max_throttle));
+    command.brake = static_cast<float>(std::min(pedal.brake, model_params_.max_brake));
+  } else {
+    // Use filtered_accel_ sign directly to arbitrate throttle vs brake.
+    // This avoids small numerical brake values fighting throttle near zero acceleration.
+    command.throttle = static_cast<float>(filtered_accel_ >= 0.0 ? filtered_cmd.throttle : 0.0);
+    command.brake = static_cast<float>(filtered_accel_ < 0.0 ? filtered_cmd.brake : 0.0);
+  }
   command.hand_brake = false;
   command.reverse = false;
   command.gear = 1;
@@ -345,14 +436,16 @@ std::vector<TrajectoryPoint> ControllerNode::trajectoryToPoints(
 
     const double target_v = static_cast<double>(tp.longitudinal_velocity_mps);
 
-    // Prefer the velocity profiler's target speed. Fall back only when the point velocity is invalid.
+    // Prefer the velocity profiler's target speed. Fall back only when the point velocity is
+    // invalid.
     if (std::isfinite(target_v) && target_v >= 0.0) {
       pt.v = target_v;
     } else {
       pt.v = controller_params_.reference_speed;
     }
 
-    // Preserve stop metadata so the controller can enforce final stop behavior without knowing behavior logic.
+    // Preserve stop metadata so the controller can enforce final stop behavior without knowing
+    // behavior logic.
     pt.is_stop_point = tp.is_stop_point;
     pt.stop_reason = tp.stop_reason;
 
@@ -397,7 +490,8 @@ VehicleState ControllerNode::odomToState(const nav_msgs::msg::Odometry & odom) c
 
 void ControllerNode::publishZero(double brake)
 {
-  // Common safe command used for stale data, invalid controller output, short trajectory, or hard stop.
+  // Common safe command used for stale data, invalid controller output, short trajectory, or hard
+  // stop.
   carla_msgs::msg::CarlaEgoVehicleControl command;
   command.header.stamp = now();
   command.header.frame_id = latest_odometry_ ? latest_odometry_->header.frame_id : "map";
@@ -409,7 +503,8 @@ void ControllerNode::publishZero(double brake)
   command.gear = 1;
   control_pub_->publish(command);
 
-  // Reset stateful filters and steering memory so the next valid command starts from a known safe state.
+  // Reset stateful filters and steering memory so the next valid command starts from a known safe
+  // state.
   previous_front_steer_ = 0.0;
   filtered_steer_ = 0.0;
   filtered_accel_ = 0.0;
@@ -427,10 +522,32 @@ bool ControllerNode::dataValid() const
   const double odometry_age = (now_t - odometry_stamp_).seconds();
 
   // Reject stale inputs to avoid driving on outdated route or ego-state information.
-  return trajectory_age <= trajectory_timeout_ && odometry_age <= odometry_timeout_;
+  if (trajectory_age > trajectory_timeout_ || odometry_age > odometry_timeout_) {
+    return false;
+  }
+
+  // Reject non-finite odometry: a NaN/Inf pose or twist would otherwise propagate
+  // through the filters and reach the published command.
+  const auto & odom_pose = latest_odometry_->pose.pose.position;
+  const auto & odom_twist = latest_odometry_->twist.twist.linear;
+  if (
+    !std::isfinite(odom_pose.x) || !std::isfinite(odom_pose.y) ||
+    !std::isfinite(odom_twist.x) || !std::isfinite(odom_twist.y))
+  {
+    return false;
+  }
+
+  // Reject non-finite trajectory points for the same reason.
+  for (const auto & point : latest_trajectory_->points) {
+    if (!std::isfinite(point.pose.position.x) || !std::isfinite(point.pose.position.y)) {
+      return false;
+    }
+  }
+
+  return true;
 }
 
-double ControllerNode::controlPeriod() const { return 1.0 / publish_rate_; }
+double ControllerNode::controlPeriod() const {return 1.0 / publish_rate_;}
 
 }  // namespace controller
 

@@ -1,9 +1,14 @@
+// Copyright 2026 Abdelrahman Eldesouky
+// SPDX-License-Identifier: MIT
+
 #ifndef CONTROLLER__VEHICLE_MODEL_HPP_
 #define CONTROLLER__VEHICLE_MODEL_HPP_
 
 #include <cmath>
 #include <stdexcept>
 #include <vector>
+
+#include "controller/longitudinal_map.hpp"
 
 namespace controller
 {
@@ -64,13 +69,17 @@ struct VehicleModelParams
   double max_decel{4.0};            ///< Maximum braking/deceleration magnitude [m/s^2].
   double max_throttle{1.0};         ///< Maximum normalized throttle command.
   double max_brake{1.0};            ///< Maximum normalized brake command.
-  bool enable_rear_steering{true};  ///< Enables coordinated rear steering when true.
+  /// Model-only counter-phase rear steering (not actuated in CARLA).
+  bool enable_rear_steering{false};
   double rear_steering_ratio{0.3};  ///< Rear-to-front steering ratio for counter-phase steering.
+  /// Coasting deceleration at walking speed [m/s^2], used for stops when there is no
+  /// longitudinal map.
+  double coast_decel{0.4};
 };
 
 /**
  * @class VehicleModel
- * @brief Kinematic double-Ackermann vehicle model and command conversion utility.
+ * @brief Kinematic bicycle model (optional model-only rear steering) and CARLA command conversion.
  *
  * Kinematic equations using a center-of-mass reference:
  *
@@ -150,6 +159,26 @@ public:
   CarlaControl toCarlaControl(const ControlInput & input) const;
 
   /**
+   * @brief Brake command [0, 1] for the last metres before a stop point.
+   *
+   * The deceleration that stops the vehicle at the point is v^2 / (2 d). With a measured
+   * longitudinal map the brake for it comes from the map (zero if coasting already gives
+   * that much). Without one, rolling drag is taken as params.coast_decel and the brake
+   * covers the rest, at least kMinStopBrake. Below kStandstillSpeed it holds full brake.
+   * Re-evaluated every cycle, so if coasting falls short the brake comes in. Full brake at
+   * walking speed was a 4 m/s^2 step and a ~20 m/s^3 jerk spike at every stop in CARLA.
+   *
+   * @param speed    Current speed [m/s].
+   * @param distance Distance to the stop point [m].
+   * @param map      Measured throttle/brake response, or nullptr.
+   */
+  double stoppingBrake(
+    double speed, double distance, const LongitudinalMap * map = nullptr) const;
+
+  static constexpr double kStandstillSpeed = 0.1;  ///< [m/s] below this, hold full brake
+  static constexpr double kMinStopBrake = 0.05;    ///< smallest brake once braking is needed
+
+  /**
    * @brief Compute signed cross-track error relative to a path pose.
    *
    * Positive error means the ego vehicle is to the left of the path heading.
@@ -185,7 +214,7 @@ public:
    *
    * @return Vehicle model parameters used by this instance.
    */
-  const VehicleModelParams & params() const { return params_; }
+  const VehicleModelParams & params() const {return params_;}
 
 private:
   VehicleModelParams params_;  ///< Vehicle geometry, actuator limits, and steering settings.

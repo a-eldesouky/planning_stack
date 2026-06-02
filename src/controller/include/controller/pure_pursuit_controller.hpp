@@ -1,3 +1,6 @@
+// Copyright 2026 Abdelrahman Eldesouky
+// SPDX-License-Identifier: MIT
+
 #ifndef CONTROLLER__PURE_PURSUIT_CONTROLLER_HPP_
 #define CONTROLLER__PURE_PURSUIT_CONTROLLER_HPP_
 
@@ -35,9 +38,21 @@ struct PurePursuitControllerParams
 {
   // Lateral control
   double reference_speed{5.0};  ///< Fallback reference speed if trajectory speed is invalid [m/s].
-  double lookahead_distance{3.0};      ///< Base lookahead distance used for path tracking [m].
-  double min_lookahead_distance{2.0};  ///< Minimum allowed lookahead distance [m].
-  double lookahead_time_gain{0.6};     ///< Speed-scaled lookahead gain [s].
+  double lookahead_distance{4.0};      ///< Base lookahead distance used for path tracking [m].
+  double min_lookahead_distance{3.0};  ///< Minimum allowed lookahead distance [m].
+  double lookahead_time_gain{0.3};     ///< Speed-scaled lookahead gain [s].
+
+  // Longitudinal reference: the profiled speed this far ahead in time (v * t) of the ego.
+  // Kept separate from the steering lookahead, which sits 3-4 m out and would read the
+  // stop-point speed long before the car gets there.
+  double speed_preview_time{0.5};  ///< [s]
+  // The profile starts at the current speed, so at standstill a zero preview reads 0 m/s
+  // and the car never pulls away. Matches the controller's stop-hold radius.
+  double speed_preview_min_distance{0.5};  ///< [m]
+  // Feedforward of the profile's own acceleration (v dv/ds). The profile is re-anchored at
+  // the measured speed every cycle, so without it the PID sees almost no error and the car
+  // accelerates and brakes far more gently than planned.
+  double accel_feedforward_gain{1.0};
 
   // Longitudinal PID control
   double kp_speed{0.8};        ///< Proportional gain for speed tracking.
@@ -113,8 +128,8 @@ public:
   void reset();
 
 private:
-  static constexpr double kEpsilon =
-    1.0e-6;  ///< Small numerical guard used to avoid division by zero in curvature and steering calculations.
+  /// Guards against division by zero in curvature and steering calculations.
+  static constexpr double kEpsilon = 1.0e-6;
 
   /**
    * @brief Compute desired longitudinal acceleration using PID speed tracking.
@@ -126,6 +141,21 @@ private:
    */
   double computeSpeedAcceleration(
     double target_speed, double current_speed, double dt);
+
+  /**
+   * @brief Profiled speed `distance` metres along the trajectory from its first point.
+   * @return Linearly interpolated speed, the last point's speed past the end, or NaN
+   *         when the points around `distance` carry invalid speeds.
+   */
+  static double speedAtDistance(const std::vector<TrajectoryPoint> & trajectory, double distance);
+
+  /**
+   * @brief Acceleration the profile plans at `distance` along the trajectory [m/s^2].
+   *
+   * Past the end of the trajectory the speed is held, so this reads 0 there.
+   */
+  static double profileAcceleration(
+    const std::vector<TrajectoryPoint> & trajectory, double distance);
 
   /**
    * @brief Convert path curvature into a front steering angle.

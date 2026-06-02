@@ -12,8 +12,10 @@ find_package(tf2 REQUIRED)
 find_package(tf2_geometry_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(planning_msgs REQUIRED)
+find_package(ament_index_cpp REQUIRED)
 
 add_library(controller_lib
+  src/longitudinal_map.cpp
   src/vehicle_model.cpp
   src/pure_pursuit_controller.cpp
 )
@@ -42,6 +44,7 @@ target_link_libraries(controller_node
 )
 
 ament_target_dependencies(controller_node
+  ament_index_cpp
   rclcpp
   nav_msgs
   carla_msgs
@@ -50,6 +53,12 @@ ament_target_dependencies(controller_node
   geometry_msgs
   planning_msgs
 )
+
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_controller tests/test_controller.cpp)
+  target_link_libraries(test_controller controller_lib)
+endif()
 
 install(TARGETS controller_lib controller_node
   ARCHIVE DESTINATION lib

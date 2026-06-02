@@ -1,15 +1,19 @@
+// Copyright 2026 Abdelrahman Eldesouky
+// SPDX-License-Identifier: MIT
+
 #ifndef CONTROLLER__CONTROLLER_NODE_HPP_
 #define CONTROLLER__CONTROLLER_NODE_HPP_
 
-#include <carla_msgs/msg/carla_ego_vehicle_control.hpp>
 #include <memory>
-#include <nav_msgs/msg/odometry.hpp>
 #include <optional>
-#include <planning_msgs/msg/trajectory.hpp>
-#include <rclcpp/rclcpp.hpp>
 #include <string>
 #include <vector>
 
+#include <carla_msgs/msg/carla_ego_vehicle_control.hpp>
+#include <nav_msgs/msg/odometry.hpp>
+#include <planning_msgs/msg/trajectory.hpp>
+#include <rclcpp/rclcpp.hpp>
+#include "controller/longitudinal_map.hpp"
 #include "controller/pure_pursuit_controller.hpp"
 #include "controller/vehicle_model.hpp"
 
@@ -158,9 +162,9 @@ private:
   rclcpp::TimerBase::SharedPtr control_timer_;  ///< Timer that runs the controller loop.
 
   std::optional<planning_msgs::msg::Trajectory>
-    latest_trajectory_;  ///< Latest received trajectory, if available.
+  latest_trajectory_;    ///< Latest received trajectory, if available.
   std::optional<nav_msgs::msg::Odometry>
-    latest_odometry_;  ///< Latest received ego odometry, if available.
+  latest_odometry_;    ///< Latest received ego odometry, if available.
   rclcpp::Time trajectory_stamp_{
     0, 0, RCL_ROS_TIME};  ///< Timestamp of the latest trajectory message.
   rclcpp::Time odometry_stamp_{0, 0, RCL_ROS_TIME};  ///< Timestamp of the latest odometry message.
@@ -172,7 +176,12 @@ private:
 
   std::unique_ptr<PurePursuitController> controller_;  ///< Pure Pursuit controller implementation.
   std::unique_ptr<VehicleModel>
-    vehicle_model_;  ///< Vehicle model used for command conversion and limits.
+  vehicle_model_;    ///< Vehicle model used for command conversion and limits.
+
+  /// Measured throttle/brake response; nullptr uses the linear accel scaling.
+  std::unique_ptr<LongitudinalMap> longitudinal_map_;
+  std::string accel_map_path_;  ///< vehicle.accel_map_path (empty: no map)
+  std::string brake_map_path_;  ///< vehicle.brake_map_path (empty: no map)
 
   VehicleModelParams model_params_;  ///< Vehicle model configuration parameters.
   PurePursuitControllerParams
@@ -184,6 +193,7 @@ private:
 
   double publish_rate_{20.0};       ///< Control loop publishing rate in Hz.
   double trajectory_timeout_{1.0};  ///< Maximum allowed age of the latest trajectory in seconds.
+  double stop_hold_distance_{0.5};  ///< Full brake once this close to a stop point [m].
   double odometry_timeout_{0.5};    ///< Maximum allowed age of the latest odometry in seconds.
   int min_trajectory_points_{
     5};  ///< Minimum number of trajectory points required to run the controller.

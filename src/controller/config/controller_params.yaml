@@ -10,8 +10,8 @@ controller_node:
       lf: 0.7725
       lr: 0.7725
       max_front_steer: 0.2792     # rad, about 16 deg
-      max_rear_steer: 0.2792      # rad, about 8 deg
-      max_steering_rate: 0.17     # rad/s;
+      max_rear_steer: 0.2792      # rad, about 16 deg
+      max_steering_rate: 0.17     # rad/s
       max_accel: 3.0              # m/s^2
       max_decel: 4.0              # m/s^2
       max_throttle: 1.0
@@ -25,9 +25,18 @@ controller_node:
       reference_speed: 5.0        # m/s fallback speed until the velocity profiler is integrated
 
       # Pure Pursuit
-      lookahead_distance: 6.0     # base lookahead distance [m]
-      min_lookahead_distance: 4.0 # lower bound [m]
+      # Ld = max(min, base + gain * v). A 6 m base cut tight Town01 turns (R 5-8 m) by more
+      # than 1 m; 4 m roughly halves that and stays stable with up to 200 ms steering delay.
+      lookahead_distance: 4.0     # base lookahead distance [m]
+      min_lookahead_distance: 3.0 # lower bound [m]
       lookahead_time_gain: 0.3    # speed-scaled lookahead gain [s]
+
+      # Speed is tracked from the profile v * speed_preview_time ahead of the car, not at the
+      # steering lookahead point, which reads the stop speed metres too early and made the
+      # car crawl the last metres to a stop line.
+      speed_preview_time: 0.5     # [s]
+      speed_preview_min_distance: 0.5  # [m] at standstill the profile reads 0 m/s at the car itself
+      accel_feedforward_gain: 1.0      # adds the profile's planned acceleration to the PID output
 
       # Longitudinal PID
       kp_speed: 0.8
@@ -42,6 +51,7 @@ controller_node:
     control:
       publish_rate: 20.0
       trajectory_timeout: 1.0
+      stop_hold_distance: 0.5     # full brake once this close to a stop point [m]
       odometry_timeout: 0.5
 
     trajectory:

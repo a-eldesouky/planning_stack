@@ -1,7 +1,11 @@
+// Copyright 2026 Abdelrahman Eldesouky
+// SPDX-License-Identifier: MIT
+
 #include "controller/pure_pursuit_controller.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace controller
@@ -30,7 +34,8 @@ PurePursuitController::PurePursuitController(
 ControllerOutput PurePursuitController::computeCommand(
   const VehicleState & state, const std::vector<TrajectoryPoint> & trajectory, double dt)
 {
-  // A valid Pure Pursuit command needs at least two trajectory points and a positive control period.
+  // A valid Pure Pursuit command needs at least two trajectory points and a positive control
+  // period.
   // Returning the default output keeps valid=false and lets the caller publish a safe stop command.
   if (trajectory.size() < 2 || dt <= 0.0) {
     return {};
@@ -68,19 +73,18 @@ ControllerOutput PurePursuitController::computeCommand(
   const double curvature = 2.0 * local_y / distance_sq;
   const double delta_front = frontSteerFromCurvature(curvature);
 
-  // Use the velocity-profiled speed at the lookahead point.
-  // v == 0.0 is a valid profiled speed (stop point); do not skip it.
-  double target_speed = controller_params_.reference_speed;
-
-  if (std::isfinite(target.v) && target.v >= 0.0) {
-    // Primary source: velocity profiler output at the lookahead target.
-    target_speed = target.v;
-  } else {
-    // Fallback for invalid data only (NaN, negative). Scan forward for the next
-    // valid speed. v == 0.0 is accepted so a stop trajectory is not bypassed.
-    for (std::size_t i = target_index; i < trajectory.size(); ++i) {
-      if (std::isfinite(trajectory[i].v) && trajectory[i].v >= 0.0) {
-        target_speed = trajectory[i].v;
+  // Speed reference: the profiled speed a short time ahead of the ego, not at the
+  // steering target. v == 0.0 is a valid profiled speed (stop point).
+  const double preview = std::max(
+    std::max(state.v, 0.0) * controller_params_.speed_preview_time,
+    controller_params_.speed_preview_min_distance);
+  double target_speed = speedAtDistance(trajectory, preview);
+  if (!std::isfinite(target_speed)) {
+    // Invalid profile data only (NaN, negative): fall back to the next valid speed.
+    target_speed = controller_params_.reference_speed;
+    for (const auto & pt : trajectory) {
+      if (std::isfinite(pt.v) && pt.v >= 0.0) {
+        target_speed = pt.v;
         break;
       }
     }
@@ -97,7 +101,9 @@ ControllerOutput PurePursuitController::computeCommand(
   ControllerOutput output;
   output.valid = true;
   output.delta_front = delta_front;
-  output.acceleration = computeSpeedAcceleration(target_speed, state.v, dt);
+  output.acceleration = controller_params_.accel_feedforward_gain *
+    profileAcceleration(trajectory, preview) +
+    computeSpeedAcceleration(target_speed, state.v, dt);
   output.target_speed = target_speed;
   output.cross_track_error = local_y;
   output.heading_error = VehicleModel::normalizeAngle(target.psi - state.psi);
@@ -119,7 +125,8 @@ double PurePursuitController::computeSpeedAcceleration(
 {
   const double error = target_speed - current_speed;
 
-  // Clamp the integral term to prevent windup when the vehicle cannot reach the target speed quickly.
+  // Clamp the integral term to prevent windup when the vehicle cannot reach the target speed
+  // quickly.
   speed_error_integral_ = std::clamp(
     speed_error_integral_ + error * dt, -controller_params_.integral_limit,
     controller_params_.integral_limit);
@@ -130,8 +137,8 @@ double PurePursuitController::computeSpeedAcceleration(
   has_previous_speed_error_ = true;
 
   const double acceleration = controller_params_.kp_speed * error +
-                              controller_params_.ki_speed * speed_error_integral_ +
-                              controller_params_.kd_speed * derivative;
+    controller_params_.ki_speed * speed_error_integral_ +
+    controller_params_.kd_speed * derivative;
 
   // Keep the acceleration request within the configured vehicle capability.
   return std::clamp(acceleration, -model_params_.max_decel, model_params_.max_accel);
@@ -194,6 +201,41 @@ double PurePursuitController::dynamicLookahead(double speed) const
   return std::max(
     controller_params_.min_lookahead_distance,
     controller_params_.lookahead_distance + controller_params_.lookahead_time_gain * speed);
+}
+
+double PurePursuitController::speedAtDistance(
+  const std::vector<TrajectoryPoint> & trajectory, double distance)
+{
+  const auto valid = [](double v) {return std::isfinite(v) && v >= 0.0;};
+  double travelled = 0.0;
+  for (std::size_t i = 1; i < trajectory.size(); ++i) {
+    const auto & a = trajectory[i - 1];
+    const auto & b = trajectory[i];
+    const double seg = std::hypot(b.x - a.x, b.y - a.y);
+    if (travelled + seg >= distance) {
+      if (!valid(a.v) || !valid(b.v)) {
+        return std::numeric_limits<double>::quiet_NaN();
+      }
+      const double t = seg > kEpsilon ? (distance - travelled) / seg : 0.0;
+      return a.v + t * (b.v - a.v);
+    }
+    travelled += seg;
+  }
+  const double last = trajectory.back().v;
+  return valid(last) ? last : std::numeric_limits<double>::quiet_NaN();
+}
+
+double PurePursuitController::profileAcceleration(
+  const std::vector<TrajectoryPoint> & trajectory, double distance)
+{
+  // a = d(v^2)/(2 ds) over a short window starting at the preview point.
+  static constexpr double kWindow = 1.0;
+  const double v0 = speedAtDistance(trajectory, distance);
+  const double v1 = speedAtDistance(trajectory, distance + kWindow);
+  if (!std::isfinite(v0) || !std::isfinite(v1)) {
+    return 0.0;
+  }
+  return (v1 * v1 - v0 * v0) / (2.0 * kWindow);
 }
 
 }  // namespace controller
