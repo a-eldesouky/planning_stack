@@ -1,0 +1,37 @@
+# Parameters for CARLA's vehicle.toyota.prius, layered over each package's own YAML.
+# Geometry from CARLA (bounding box 4.51 x 2.01 m; wheel positions 1.420 m ahead of and
+# 1.399 m behind the actor origin, wheelbase 2.819 m).
+# CARLA's steer command is normalized, so the controller needs the angle that steer = 1.0
+# produces: about 62 deg (1.08 rad), measured from yaw rate at 2-3 m/s
+# (validation/carla/steer_id.py vehicle.toyota.prius 2.819: 59-64 deg per unit).
+# Planning uses the real car's limit instead (turning circle ~5.1 m -> 0.50 rad), since
+# CARLA lets the wheels turn a physically unrealistic 70 deg.
+# Throttle and brake go through maps measured with validation/carla/longitudinal_map.py:
+# the Prius brakes at -2.1 m/s^2 with brake 0.2 and -8.3 with 0.5 at 8 m/s, which no
+# linear scaling can follow.
+controller_node:
+  ros__parameters:
+    vehicle:
+      wheelbase: 2.819
+      lf: 1.420
+      lr: 1.399
+      max_front_steer: 1.08
+      # Road-wheel rate of a real car (steering wheel ~540 deg/s at ~15:1). The package
+      # default 0.17 rad/s is the small design vehicle's; with it the Prius, which needs
+      # about 0.44 rad for Town01's tight corners, steered too late and ran wide into the curb.
+      max_steering_rate: 0.6
+      accel_map_path: "package://planning_stack_bringup/config/prius/accel_map.csv"
+      brake_map_path: "package://planning_stack_bringup/config/prius/brake_map.csv"
+behavior_planner_node:
+  ros__parameters:
+    ego_length: 4.51
+local_planner_node:
+  ros__parameters:
+    vehicle:
+      wheelbase: 2.819
+      lf: 1.420
+      lr: 1.399
+      width: 2.01
+      length: 4.51
+      max_steering_angle: 0.50
+      min_turning_radius: 5.15

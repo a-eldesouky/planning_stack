@@ -1,0 +1,19 @@
+{
+  "objects": [
+    {"type": "sensor.pseudo.traffic_lights", "id": "traffic_lights"},
+    {"type": "sensor.pseudo.actor_list", "id": "actor_list"},
+    {
+      "type": "vehicle.toyota.prius",
+      "id": "ego_vehicle",
+      "sensors": [
+        {"type": "sensor.other.collision", "id": "collision", "spawn_point": {"x": 0.0, "y": 0.0, "z": 0.0}},
+        {"type": "sensor.other.lane_invasion", "id": "lane_invasion", "spawn_point": {"x": 0.0, "y": 0.0, "z": 0.0}},
+        {"type": "sensor.pseudo.tf", "id": "tf"},
+        {"type": "sensor.pseudo.objects", "id": "objects"},
+        {"type": "sensor.pseudo.odom", "id": "odometry"},
+        {"type": "sensor.pseudo.speedometer", "id": "speedometer"},
+        {"type": "actor.pseudo.control", "id": "control"}
+      ]
+    }
+  ]
+}
