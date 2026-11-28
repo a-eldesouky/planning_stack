@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="990" height="470" viewBox="0 0 990 470" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#c9d1d9"/>
+    </marker>
+    <marker id="arrow-in" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#f0883e"/>
+    </marker>
+  </defs>
+
+  <!-- card -->
+  <rect x="0" y="0" width="990" height="470" rx="14" fill="#0d1117"/>
+
+  <!-- row 1: map -->
+  <g>
+    <!-- point cloud (cylinder) -->
+    <path d="M40,64 a85,10 0 0,1 170,0 v50 a85,10 0 0,1 -170,0 z" fill="#132a1c" stroke="#3fb950" stroke-width="1.5"/>
+    <path d="M40,64 a85,10 0 0,0 170,0" fill="none" stroke="#3fb950" stroke-width="1.5"/>
+    <text x="125" y="96" fill="#e6edf3" font-size="14" font-weight="600" text-anchor="middle">Town01.pcd</text>
+    <text x="125" y="113" fill="#8b949e" font-size="12" text-anchor="middle">point cloud map</text>
+
+    <!-- lanelet2 map (cylinder) -->
+    <path d="M300,64 a85,10 0 0,1 170,0 v50 a85,10 0 0,1 -170,0 z" fill="#132a1c" stroke="#3fb950" stroke-width="1.5"/>
+    <path d="M300,64 a85,10 0 0,0 170,0" fill="none" stroke="#3fb950" stroke-width="1.5"/>
+    <text x="385" y="96" fill="#e6edf3" font-size="14" font-weight="600" text-anchor="middle">Lanelet2 map</text>
+    <text x="385" y="113" fill="#8b949e" font-size="12" text-anchor="middle">Town01_lanelet2.osm</text>
+
+    <!-- mission planner -->
+    <rect x="560" y="60" width="170" height="60" rx="8" fill="#161b22" stroke="#58a6ff" stroke-width="1.5"/>
+    <text x="645" y="86" fill="#e6edf3" font-size="14" font-weight="600" text-anchor="middle">Mission planner</text>
+    <text x="645" y="104" fill="#8b949e" font-size="12" text-anchor="middle">A* on the lanelet graph</text>
+
+    <!-- goal -->
+    <rect x="810" y="70" width="140" height="40" rx="20" fill="#1c1530" stroke="#d2a8ff" stroke-width="1.5"/>
+    <text x="880" y="95" fill="#e6edf3" font-size="13" text-anchor="middle">RViz goal pose</text>
+
+    <line x1="210" y1="90" x2="296" y2="90" stroke="#c9d1d9" stroke-width="1.5" marker-end="url(#arrow)"/>
+    <text x="253" y="82" fill="#8b949e" font-size="11" text-anchor="middle">map_builder</text>
+    <line x1="470" y1="90" x2="556" y2="90" stroke="#c9d1d9" stroke-width="1.5" marker-end="url(#arrow)"/>
+    <line x1="810" y1="90" x2="734" y2="90" stroke="#c9d1d9" stroke-width="1.5" marker-end="url(#arrow)"/>
+  </g>
+
+  <!-- route fan-out -->
+  <polyline points="645,120 645,178 120,178 120,226" fill="none" stroke="#c9d1d9" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <polyline points="370,178 370,226" fill="none" stroke="#c9d1d9" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <text x="655" y="156" fill="#8b949e" font-size="11">route</text>
+
+  <!-- row 2: planning chain -->
+  <g>
+    <rect x="40" y="230" width="160" height="60" rx="8" fill="#161b22" stroke="#58a6ff" stroke-width="1.5"/>
+    <text x="120" y="256" fill="#e6edf3" font-size="14" font-weight="600" text-anchor="middle">Behavior planner</text>
+    <text x="120" y="274" fill="#8b949e" font-size="12" text-anchor="middle">BehaviorTree.CPP</text>
+
+    <rect x="290" y="230" width="160" height="60" rx="8" fill="#161b22" stroke="#58a6ff" stroke-width="1.5"/>
+    <text x="370" y="256" fill="#e6edf3" font-size="14" font-weight="600" text-anchor="middle">Local planner</text>
+    <text x="370" y="274" fill="#8b949e" font-size="12" text-anchor="middle">Hybrid A* + spline</text>
+
+    <rect x="540" y="230" width="160" height="60" rx="8" fill="#161b22" stroke="#58a6ff" stroke-width="1.5"/>
+    <text x="620" y="256" fill="#e6edf3" font-size="14" font-weight="600" text-anchor="middle">Velocity profiler</text>
+    <text x="620" y="274" fill="#8b949e" font-size="12" text-anchor="middle">speed and stops</text>
+
+    <rect x="790" y="230" width="160" height="60" rx="8" fill="#161b22" stroke="#58a6ff" stroke-width="1.5"/>
+    <text x="870" y="256" fill="#e6edf3" font-size="14" font-weight="600" text-anchor="middle">Controller</text>
+    <text x="870" y="274" fill="#8b949e" font-size="12" text-anchor="middle">Pure Pursuit + PID</text>
+
+    <line x1="200" y1="260" x2="286" y2="260" stroke="#c9d1d9" stroke-width="1.5" marker-end="url(#arrow)"/>
+    <text x="245" y="242" fill="#8b949e" font-size="11" text-anchor="middle">behavior</text>
+    <text x="245" y="254" fill="#8b949e" font-size="11" text-anchor="middle">command</text>
+    <line x1="450" y1="260" x2="536" y2="260" stroke="#c9d1d9" stroke-width="1.5" marker-end="url(#arrow)"/>
+    <text x="495" y="252" fill="#8b949e" font-size="11" text-anchor="middle">trajectory</text>
+    <line x1="700" y1="260" x2="786" y2="260" stroke="#c9d1d9" stroke-width="1.5" marker-end="url(#arrow)"/>
+    <text x="745" y="242" fill="#8b949e" font-size="11" text-anchor="middle">timed</text>
+    <text x="745" y="254" fill="#8b949e" font-size="11" text-anchor="middle">trajectory</text>
+  </g>
+
+  <!-- row 3: simulator -->
+  <rect x="40" y="360" width="910" height="52" rx="8" fill="#2a1a10" stroke="#f0883e" stroke-width="1.5"/>
+  <text x="495" y="391" fill="#e6edf3" font-size="14" font-weight="600" text-anchor="middle">CARLA 0.9.16 + ROS 2 bridge</text>
+
+  <line x1="870" y1="290" x2="870" y2="356" stroke="#c9d1d9" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <text x="880" y="328" fill="#8b949e" font-size="11">control command</text>
+
+  <line x1="120" y1="360" x2="120" y2="294" stroke="#f0883e" stroke-width="1.5" stroke-dasharray="5,4" marker-end="url(#arrow-in)"/>
+  <text x="130" y="330" fill="#f0883e" font-size="11">objects, traffic lights</text>
+  <line x1="370" y1="360" x2="370" y2="294" stroke="#f0883e" stroke-width="1.5" stroke-dasharray="5,4" marker-end="url(#arrow-in)"/>
+  <text x="380" y="330" fill="#f0883e" font-size="11">objects</text>
+
+  <text x="495" y="445" fill="#8b949e" font-size="12" text-anchor="middle">Every node also reads the ego odometry from the bridge.</text>
+</svg>

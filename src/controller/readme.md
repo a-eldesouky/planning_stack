@@ -22,7 +22,7 @@ Published output:
 
 ## Purpose
 
-The goal of this task is to convert the planned and velocity-profiled trajectory into low-level vehicle commands.
+The controller turns the velocity-profiled trajectory into low-level vehicle commands.
 
 The controller is responsible for:
 

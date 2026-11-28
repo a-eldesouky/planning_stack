@@ -22,7 +22,7 @@ Published outputs:
 
 ## Purpose
 
-The goal of this task is to generate a safe and locally feasible trajectory from the global route.
+The local planner turns the global route into a local trajectory the car can drive without hitting obstacles.
 
 The local planner is responsible for:
 

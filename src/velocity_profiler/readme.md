@@ -25,7 +25,7 @@ Published outputs:
 
 ## Purpose
 
-The goal of this task is to provide a feasible velocity profile for the controller.
+The velocity profiler gives the controller a speed for every trajectory point that respects the acceleration, braking and curve limits.
 
 The velocity profiler is responsible for longitudinal trajectory timing only.
 

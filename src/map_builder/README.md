@@ -2,7 +2,7 @@
 
 Builds a Lanelet2 HD map of a CARLA town from its point cloud map (`.pcd`, x y z only), and scores the result against CARLA's own lane data.
 
-The rule that keeps it honest: **the point cloud goes into the builder, CARLA's lane data goes only into the scorer.**
+The point cloud is the builder's only input. CARLA's lane data is read only by the scorer, so the scores measure the map against data the builder never saw.
 
 ## Pipeline
 
@@ -45,7 +45,7 @@ tests/             synthetic point clouds and masks: a crossroads with sidewalks
                    the .pcd reader's three formats
 ```
 
-## What a point cloud gives, and what it does not
+## What the point cloud contains
 
 CARLA's point cloud maps are the town's surfaces sampled every 10 to 15 cm. They have no intensity, so lane paint, which is flat, does not show at all.
 
@@ -63,11 +63,11 @@ Real point cloud maps carry LiDAR intensity, where paint shows up bright; lanes 
 
 ## Bridges, ramps and slopes
 
-Heights are handled in three places:
+Heights are handled in three places.
 
-1. **Surfaces.** A ramp climbing at 10 % changes height by 2 cm between two 0.2 m cells, well inside the 4 cm that keeps a surface together, so a road and the ramp it climbs are one surface. A deck and the street under it are two levels of the same cells.
-2. **Sheets.** Sheet 0 is the lowest surface everywhere; neighbouring cells with a height step over 0.4 m are cut apart, so a ramp onto a bridge stays connected while the bridge and the street below never touch. Upper-level pieces shorter than 30 m (a deck patch over a crossing street) are not built as roads. Thin holes in a sheet (bridge pillars hiding a strip of the street) are filled with the height of the road around them.
-3. **Joining.** Where a road is cut by a crossing, its dead ends are joined by lining them up in direction, lateral position and slope, over gaps of up to 120 m.
+1. Surfaces: a ramp climbing at 10 % changes height by 2 cm between two 0.2 m cells, well inside the 4 cm that keeps a surface together, so a road and the ramp it climbs are one surface. A deck and the street under it are two levels of the same cells.
+2. Sheets: sheet 0 is the lowest surface everywhere; neighbouring cells with a height step over 0.4 m are cut apart, so a ramp onto a bridge stays connected while the bridge and the street below never touch. Upper-level pieces shorter than 30 m (a deck patch over a crossing street) are not built as roads. Thin holes in a sheet (bridge pillars hiding a strip of the street) are filled with the height of the road around them.
+3. Joining: where a road is cut by a crossing, its dead ends are joined by lining them up in direction, lateral position and slope, over gaps of up to 120 m.
 
 `tests/test_multilevel.py` builds a synthetic point cloud: a road climbing at 10 % to a 6 m deck over a street, with pillars under the deck hiding a strip of the street. It checks that the street stays one piece at z = 0, the bridge is stitched in both directions with heights within 0.15 m, there is no false junction between the levels, and Lanelet2 routes over the bridge. The test fails with any of hole filling, height levels or the cliff split turned off.
 
@@ -92,7 +92,7 @@ For CARLA's own `HDMaps/TownXX.pcd`, which are in CARLA's left-handed frame, add
 
 Same code and parameters on every town. Town01 to Town03 are built from the ROS-frame point cloud maps in CARLA's `autoware-contents` repository, Town05 from CARLA 0.9.16's `HDMaps/Town05.pcd`. Scores come from `score.py` against CARLA's driving lanes from the town's OpenDRIVE file, sampled every 0.5 m. A CARLA lane point counts as matched when a built lane runs through it in the same direction (within 45°) and at the same height (within 1.5 m).
 
-**Lane level: Town01 and Town02**, two-lane streets with curbs, no parking strips.
+Town01 and Town02 are scored at lane level. Both have two-lane streets with curbs and no parking strips.
 
 | | Town01 | Town02 |
 | --- | --- | --- |
@@ -109,7 +109,7 @@ Town02's road surface in the point cloud is 0.215 m above the heights in its Ope
 
 For scale: the Autoware Town01 Lanelet2 map, put through the same scorer, gets 99.8 % road recall within 0.5 m with 0.24 / 0.40 m centreline error. Its centrelines are drawn rather than measured, so the error is the offset between its lanes and CARLA's lane centres.
 
-**Height: Town03 and Town05**, cities with roads on several levels. Road found = CARLA lane points outside junctions with a built lane within 2 m at the same height (within 1.5 m), whatever the lane layout:
+Town03 and Town05 have roads on several levels and are scored by height. "Road found" is the share of CARLA lane points outside junctions that have a built lane within 2 m at the same height (within 1.5 m), whatever the lane layout:
 
 | Road found | Town03 | Town05 |
 | --- | --- | --- |
@@ -122,17 +122,17 @@ For scale: the Autoware Town01 Lanelet2 map, put through the same scorer, gets 9
 | Stitches across levels | 0 (no road passes under another) | 18 |
 | Lanelet2 routing graph errors | 0 | 0 |
 
-The roads and their heights are found; the lanes on them are not, because these towns' streets have parking strips that look exactly like lanes in a point cloud (next section). At lane level Town03 gets 57.2 % road recall within 0.5 m and 32.4 % built lanes matching, Town05 50.3 % and 45.2 %; junction movements 162 / 228 and 261 / 268.
+The builder finds these roads at the right height but lays their lanes out wrong: the streets have parking strips, which look exactly like lanes in a point cloud (see below). At lane level Town03 gets 57.2 % road recall within 0.5 m and 32.4 % built lanes matching, Town05 50.3 % and 45.2 %; junction movements 162 / 228 and 261 / 268.
 
 Where the misses are:
 
-- **Parking strips.** Town03's 23 m streets are four lanes with 4.6 m strips on each side, its 16 m streets two lanes with 4.5 m strips; Town05's 16 m streets are four lanes. The strips are flat and level with the lanes, so a 16 m road gets five lanes of 3.2 m and a 23 m road seven, misplaced against CARLA's. One-way streets (Town03's 10.5 m roads) are built two-way.
-- **Raised medians 2 m wide** leave a hole in the road surface, and the skeleton runs around it on both sides, so the road is cut at each end (Town03, Town05).
-- **A plaza at road level.** Town05's central square has no curb against the streets around it, so it joins the road and the junctions around it become one large junction area.
+- Parking strips. Town03's 23 m streets are four lanes with 4.6 m strips on each side, its 16 m streets two lanes with 4.5 m strips; Town05's 16 m streets are four lanes. The strips are flat and level with the lanes, so a 16 m road gets five lanes of 3.2 m and a 23 m road seven, misplaced against CARLA's. One-way streets (Town03's 10.5 m roads) are built two-way.
+- Raised medians 2 m wide leave a hole in the road surface, and the skeleton runs around it on both sides, so the road is cut at each end (Town03, Town05).
+- A plaza at road level. Town05's central square has no curb against the streets around it, so it joins the road and the junctions around it become one large junction area.
 
 ## Limits
 
-- Lanes come from the road's width, not from paint the cloud does not have: lane count, one-way roads, parking strips, turn pockets and lane lines are inferred or missing. Streets with parking strips get the wrong lane layout.
+- Lanes come from the road's width because the cloud has no paint. Lane count and directions are inferred; one-way roads, parking strips, turn pockets and lane lines are missing. Streets with parking strips get the wrong lane layout.
 - A road needs a curb. Roads that run into terrain at the same height without one, such as Town04's highway and Town07's rural roads, are not separated from the ground around them; on those towns the builder finds almost no road.
 - A level area joined to the road without a curb (a plaza, a car park entrance) becomes part of the road. CARLA's own `HDMaps/Town01.pcd` differs from the `autoware-contents` copy: in one block an area level with the street, with no curb, joins the road, and Town01 built from it gets 61.6 % road recall instead of 98.7 %.
 - No stop lines, traffic lights or speed limits in the map yet.

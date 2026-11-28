@@ -24,14 +24,7 @@ Published outputs:
 
 ## Purpose
 
-The goal of this task is to provide a global route that can be used by:
-
-* Behavior Planner
-* Local Planner
-* Velocity Profile Generator
-* Controller
-
-The mission planner is responsible for high-level routing only.
+The behavior planner and the local planner both read the route. The mission planner does high-level routing only.
 
 It does not handle:
 
@@ -42,7 +35,7 @@ It does not handle:
 
 Those responsibilities are handled by later planning stack modules.
 
-## System Design
+## System design
 
 The package is divided into two main parts:
 
@@ -121,7 +114,7 @@ Published topics:
 /mission_planner/route_display
 ```
 
-## Planning Approach
+## Planning approach
 
 The mission planner treats the HD map as a directed graph.
 
@@ -152,13 +145,9 @@ Build route waypoints
 Publish route
 ```
 
-## Heading-Aware Lanelet Snapping
+## Heading-aware lanelet snapping
 
-The planner does not use position-only snapping.
-
-It also checks the heading difference between the vehicle pose and lanelet heading.
-
-This is important because opposite-direction lanes may be close to each other.
+The planner matches a pose to a lanelet by position and heading, because lanes of opposite directions run side by side.
 
 Example:
 
@@ -169,11 +158,9 @@ north heading → north lane
 south heading → south lane
 ```
 
-This prevents the planner from selecting the wrong lane direction.
-
 The search looks within 2 m, then within 5 m, for a centerline point whose heading is within 90° of the pose. If neither finds one, the pose is rejected and planning fails (the node keeps its current route and logs it). An earlier position-only fallback picked the opposite-direction lane in that case, and A* then returned a loop around the town: 1.5 km for a 60 m trip in CARLA, and a re-plan loop after the car had left the road.
 
-## A* Search
+## A* search
 
 The A* search operates on lanelet IDs.
 
@@ -198,11 +185,11 @@ lanelet_<right turn through the T junction>
 lanelet_<road 9, westbound>
 ```
 
-## Route Trimming
+## Route trimming
 
 A* returns full lanelets, but the vehicle may start or stop in the middle of a lanelet.
 
-Therefore, the route builder trims:
+The route builder trims:
 
 * the first lanelet from the closest point to the ego pose
 * the last lanelet up to the closest point to the goal pose
@@ -210,7 +197,7 @@ Therefore, the route builder trims:
 
 This avoids generating a route that starts behind the vehicle or continues beyond the goal.
 
-## Route Message
+## Route message
 
 The package publishes a custom route message:
 
@@ -235,9 +222,7 @@ Each route waypoint includes useful metadata for later modules:
 * junction flag
 * curvature estimate
 
-This makes the route useful for planning, not only visualization.
-
-## Curvature Estimation
+## Curvature estimation
 
 The node estimates curvature for route waypoints using a three-point geometric method.
 
@@ -247,13 +232,9 @@ current waypoint
 next waypoint
 ```
 
-This provides a simple curvature estimate that can be used later by the velocity profile generator.
+The three-point window runs across the whole route, including across lanelet boundaries and junction entries, so a lanelet's first and last waypoints get their estimate from their real neighbours.
 
-Sharp curves can be assigned lower speeds in later tasks.
-
-The three-point window runs across the whole route, not reset at each lanelet boundary: a lanelet's first and last waypoint get a real estimate from their true neighbours (including across junction entries), instead of copying the previous lanelet's last value.
-
-## Route Deviation / Re-planning
+## Route deviation and re-planning
 
 The node re-plans to the same goal if the ego vehicle drifts more than `kReplanDeviationThresholdM` (5 m) from the nearest waypoint on the active route. This is checked on every odometry message and throttled to at most once every `kMinReplanIntervalS` (1 s) so a repeated planning failure is not retried on every tick.
 
@@ -270,31 +251,25 @@ For each waypoint, the node estimates lane and road width from its own lanelet's
 
 Every road in the current map is one lane per direction (see hd_map's `RoadLanesHaveNoLaneChangeNeighbours` test): a lanelet's own boundaries are the road's real curb on one side and the shared virtual median on the other, so the two directions' lanes are equal width and together span the whole road. Summing the distances to this lane's own two boundaries therefore gives this lane's own width, which is half the total road width. This under-counts a road built with more than one lane per direction (none exist in the current map).
 
-These fields are useful for:
-
-* normal lane following
-* local planning constraints
-* future obstacle avoidance logic
-
 If boundaries are not available, default values are used instead of failing the route. The width math lives in `route_enrichment.{hpp,cpp}` and is unit-tested in `tests/test_route_enrichment.cpp` independently of ROS.
 
-## ROS 2 Interfaces
+## ROS 2 interfaces
 
-### Subscribed Topics
+### Subscribed topics
 
 | Topic                           | Type                              | Description              |
 | ------------------------------- | --------------------------------- | ------------------------ |
 | `/carla/ego_vehicle/odometry` | `nav_msgs/msg/Odometry`         | Current ego vehicle pose |
 | `/goal_pose`                  | `geometry_msgs/msg/PoseStamped` | Goal pose from RViz2     |
 
-### Published Topics
+### Published topics
 
 | Topic                              | Type                        | Description                           |
 | ---------------------------------- | --------------------------- | ------------------------------------- |
 | `/mission_planner/route`         | `planning_msgs/msg/Route` | Route for downstream planning modules |
 | `/mission_planner/route_display` | `nav_msgs/msg/Path`       | Route visualization in RViz2          |
 
-## Package Structure
+## Package structure
 
 ```text
 mission_planner/
@@ -375,7 +350,7 @@ ros2 launch mission_planner mission_planner.launch.py \
   hd_map_path:=/absolute/path/to/lanelet2_map.osm
 ```
 
-## RViz2 Workflow
+## RViz2 workflow
 
 1. Open RViz2.
 2. Set the fixed frame to:
